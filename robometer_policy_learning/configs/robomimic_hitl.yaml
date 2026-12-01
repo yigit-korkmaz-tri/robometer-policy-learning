@@ -118,7 +118,8 @@ hitl:
   criteria_num_samples: 8   # [diffusion_mile] action samples for the probit MC estimate (each = 1 reverse-diffusion)
   criteria_score_mc_samples: 1   # [diffusion_mile*] diffusion-noising samples used to estimate ell(a,s)
   criteria_probit_scale: 1.0   # [diffusion_mile*] probit scale beta on the score gap
-  # Dataset-level reweighting for weighted BC (requires alg.offline_alg_name=bc + use_weighted_bc=true).
+  # Dataset-level reweighting for weighted cloning. Requires one of: alg.offline_alg_name=bc +
+  # offline_algorithm.use_weighted_bc=true, dp + use_weighted_dp=true, or flow + use_weighted_fm=true.
   reweighting: null   # null | sirius | iwr
 
 # Teleop (keyboard or 3D SpaceMouse) + rendering

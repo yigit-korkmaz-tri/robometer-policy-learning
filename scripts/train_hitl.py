@@ -91,8 +91,9 @@ diffusion policies via ``dp`` exactly as they do on Gaussian policies via ``bc``
   * Diffusion MILE: alg.offline_alg_name=diffusion_mile  hitl.store_only_human=false  (DiffusionActor)
   * Flow MILE:      alg.offline_alg_name=flow_mile  hitl.store_only_human=false  (FlowMatchingActor)
   * HG-DAgger:      alg.offline_alg_name=bc|dp  hitl.store_only_human=true
-  * SIRIUS / IWR:   alg.offline_alg_name=bc|dp  hitl.store_only_human=false  hitl.reweighting=sirius|iwr
+  * SIRIUS / IWR:   alg.offline_alg_name=bc|dp|flow  hitl.store_only_human=false  hitl.reweighting=sirius|iwr
                     + offline_algorithm.use_weighted_bc=true (bc) / use_weighted_dp=true (dp)
+                    / use_weighted_fm=true (flow)
 
 ``load_dir`` points at a *pretraining run output directory*. The env / training / model / policy
 config is read from ``load_dir/.hydra/config.yaml`` so it matches the loaded model exactly, and the
@@ -900,14 +901,16 @@ def main(cfg: DictConfig):
 
     reweighting = OmegaConf.select(cfg, "hitl.reweighting", default=None)
     # Reweighting (SIRIUS / IWR) per-sample weights are only consumed by a cloning algo with weighting
-    # enabled: BC with use_weighted_bc=true, or DP with use_weighted_dp=true.
+    # enabled: BC with use_weighted_bc=true, DP with use_weighted_dp=true, or flow with use_weighted_fm=true.
     _weighted_bc = alg_name == "bc" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_bc", default=False)
     _weighted_dp = alg_name == "dp" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_dp", default=False)
-    if reweighting in ("sirius", "iwr") and not (_weighted_bc or _weighted_dp):
+    _weighted_fm = alg_name == "flow" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_fm", default=False)
+    if reweighting in ("sirius", "iwr") and not (_weighted_bc or _weighted_dp or _weighted_fm):
         logger.warning(
             f"hitl.reweighting={reweighting} computes per-sample weights, but they are only consumed by a "
-            "weighted cloning algo: set (alg.offline_alg_name=bc, offline_algorithm.use_weighted_bc=true) "
-            "or (alg.offline_alg_name=dp, offline_algorithm.use_weighted_dp=true)."
+            "weighted cloning algo: set (alg.offline_alg_name=bc, offline_algorithm.use_weighted_bc=true), "
+            "(alg.offline_alg_name=dp, offline_algorithm.use_weighted_dp=true), or "
+            "(alg.offline_alg_name=flow, offline_algorithm.use_weighted_fm=true)."
         )
 
     # ---- Rollout/teleop worker ----
