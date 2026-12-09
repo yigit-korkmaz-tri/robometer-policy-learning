@@ -188,6 +188,7 @@ from robometer_policy_learning.utils.hitl_utils import (
     compute_sirius_weights,
     describe_control_mode,
     get_intervention_criteria,
+    label_action_modes,
     load_precollected_hitl,
 )
 from robometer_policy_learning.utils.training_utils import save_checkpoint
@@ -1223,6 +1224,17 @@ def main(cfg: DictConfig):
                         f"FlowMILE: stored rollout samples for {n_written} new transitions "
                         f"(from iteration {it + 1}'s collection policy)."
                     )
+            # FlowMILE: flag label-0 steps inside the pre-takeover window on info["pre_intervention"].
+            # With offline_algorithm.pre_intervention_window > 0 they are dropped from the probit BCE;
+            # with 0 the flag (SIRIUS's 15-step window) only feeds the w_pre / rank_acc_pre diagnostics.
+            if hasattr(algo, "pre_intervention_window"):
+                pre_w = int(algo.pre_intervention_window) or 15
+                labeled, mode_counts = label_action_modes(online_buffer, pre_w)
+                for t, mode in labeled:
+                    if t.info is None:
+                        t.info = {}
+                    t.info["pre_intervention"] = mode == "pre_intervention"
+                logger.info(f"FlowMILE: pre-intervention window W={pre_w} -> action-mode counts {dict(mode_counts)}")
             # Save this round's data BEFORE any retrain_from_init reset: algo.actor is still the policy
             # that collected it (the saved actor is what reproduces its recorded noise / pools).
             if save_round_datasets and not any(

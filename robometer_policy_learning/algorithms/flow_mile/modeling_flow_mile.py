@@ -19,6 +19,7 @@ MILE's marginal p(nu=1 | s), estimated by Monte Carlo samples from the trainable
 from __future__ import annotations
 
 import copy
+import math
 from typing import Optional, Union
 
 import numpy as np
@@ -42,23 +43,37 @@ EPS = 1e-4
 
 
 def _flow_matching_target(
-    actor: FlowMatchingActor, actions: torch.Tensor
+    actor: FlowMatchingActor,
+    actions: torch.Tensor,
+    noise: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Draw one conditional flow-matching sample for ``actions`` ``[B, H, A]``.
 
     Returns ``(x_t, t, target)`` where ``x0 ~ N(0, I)``, ``t ~ U(0, 1)`` per-sample,
     ``x_t = (1 - (1 - sigma_min) t) x0 + t * actions`` is the OT interpolant, and
     ``target = actions - (1 - sigma_min) x0`` is the (constant) target velocity. ``t`` is
-    returned as ``[B]`` for the network's time embedding.
+    returned as ``[B]`` for the network's time embedding. ``noise=(x0, t)`` reuses a pre-drawn pair
+    instead (common random numbers across actors, see ``shared_score_noise``).
     """
     sigma_min = float(actor.sigma_min)
     batch_size = actions.shape[0]
-    x0 = torch.randn_like(actions)
-    t = torch.rand(batch_size, device=actions.device)
+    if noise is None:
+        x0 = torch.randn_like(actions)
+        t = torch.rand(batch_size, device=actions.device)
+    else:
+        x0, t = noise
     t_expand = t.view(batch_size, *([1] * (actions.dim() - 1)))
     x_t = (1.0 - (1.0 - sigma_min) * t_expand) * x0 + t_expand * actions
     target = actions - (1.0 - sigma_min) * x0
     return x_t, t, target
+
+
+# Per-transition info key (bool) the HITL loop sets on label-0 steps within the pre-takeover window.
+PRE_INTERVENTION_INFO_KEY = "pre_intervention"
+
+
+def _normal_pdf(x: torch.Tensor) -> torch.Tensor:
+    return torch.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
 class FlowMILE(BaseAlgorithm):
@@ -154,6 +169,10 @@ class FlowMILE(BaseAlgorithm):
             config.condition_nonintervention_on_robot
         )
         self.reference_relative_score = bool(config.reference_relative_score)
+        self.shared_score_noise = bool(getattr(config, "shared_score_noise", False))
+        self.pre_intervention_window = int(getattr(config, "pre_intervention_window", 0))
+        # Per-row label-0/label-1 stats from the latest _compute_intervention_probs (diagnostics only).
+        self._last_row_stats = {}
         # Collection-time rollout-sample pool for the probit baseline (see config + precompute_rollout_samples).
         # When enabled, each state's baseline negatives are drawn from a frozen pool stored on the
         # transition's info dict (under self.stored_rollout_key) at its collection round, rather than
@@ -244,6 +263,8 @@ class FlowMILE(BaseAlgorithm):
         print(f"FlowMILE: nonintervention_marginal={self.nonintervention_marginal}")
         print(f"FlowMILE: detach_rollout_marginal={self.detach_rollout_marginal}")
         print(f"FlowMILE: reference_relative_score={self.reference_relative_score}")
+        print(f"FlowMILE: shared_score_noise={self.shared_score_noise}")
+        print(f"FlowMILE: pre_intervention_window={self.pre_intervention_window}")
         print(f"FlowMILE: use_stored_rollout_samples={self.use_stored_rollout_samples}")
         if self.use_stored_rollout_samples:
             print(f"FlowMILE: stored_rollout_pool_size={self.stored_rollout_pool_size}")
@@ -485,23 +506,41 @@ class FlowMILE(BaseAlgorithm):
         actor: FlowMatchingActor,
         global_cond: torch.Tensor,
         actions: torch.Tensor,
+        noise: Optional[list] = None,
     ) -> torch.Tensor:
         """Per-row flow-matching loss using a PRECOMPUTED global conditioning.
 
         ``actions`` ``[N, horizon, action_dim]`` and ``global_cond`` ``[N, cond]`` share the leading
         batch dim ``N`` (``N`` may be ``K*B`` for stacked scoring). The obs encode is done by the
         caller so it is not repeated per Monte Carlo sample / per stacked sample. Returns ``[N]``.
+        ``noise`` (from :meth:`_draw_score_noise`) pins the ``(x0, t)`` draws; None => fresh draws.
         """
         actions = self._prepare_actions(actions)
+        if noise is None:
+            noise = [None] * self.score_monte_carlo_samples
 
         losses = []
-        for _ in range(self.score_monte_carlo_samples):
-            x_t, t, target = _flow_matching_target(actor, actions)
+        for nz in noise:
+            x_t, t, target = _flow_matching_target(actor, actions, noise=nz)
             v_pred = actor.predict_velocity(x_t, t, global_cond)
             per_element = (v_pred - target).pow(2)
             losses.append(self._flatten_score_shape(per_element))
 
         return torch.stack(losses, dim=0).mean(dim=0)
+
+    def _draw_score_noise(self, actions: torch.Tensor) -> Optional[list]:
+        """``score_monte_carlo_samples`` ``(x0, t)`` pairs for ``actions``, or None when not shared.
+
+        Only used with ``shared_score_noise`` + ``reference_relative_score``, so the online and the
+        reference loss in ``ell = loss_0 - loss_theta`` see identical noise and their shared part cancels.
+        """
+        if not (self.shared_score_noise and self.reference_relative_score):
+            return None
+        actions = self._prepare_actions(actions)
+        return [
+            (torch.randn_like(actions), torch.rand(actions.shape[0], device=actions.device))
+            for _ in range(self.score_monte_carlo_samples)
+        ]
 
     def _flow_losses(
         self,
@@ -537,14 +576,17 @@ class FlowMILE(BaseAlgorithm):
         The reference-relative variant is positive when the online actor's velocity field fits the
         action better than the frozen rollout policy/reference.
         """
-        theta_loss = self._flow_losses(self.online_actor, obs, actions)
         if not self.reference_relative_score:
-            return -theta_loss
+            return -self._flow_losses(self.online_actor, obs, actions)
 
         if self.rollout_policy is None:
             raise RuntimeError("reference_relative_score=True requires a frozen rollout_policy.")
+        noise = self._draw_score_noise(actions)
+        theta_loss = self._flow_losses_with_cond(self.online_actor, self.online_actor.encode_obs(obs), actions, noise)
         with torch.no_grad():
-            ref_loss = self._flow_losses(self.rollout_policy, obs, actions)
+            ref_loss = self._flow_losses_with_cond(
+                self.rollout_policy, self.rollout_policy.encode_obs(obs), actions, noise
+            )
         return ref_loss - theta_loss
 
     def _score_stacked_actions(
@@ -567,7 +609,8 @@ class FlowMILE(BaseAlgorithm):
         # encode_obs(obs) is [B, cond]; .repeat(K, 1) tiles the whole obs block K times, so row
         # (k*B + b) is conditioned on obs b — matching the reshape order above.
         online_cond = self.online_actor.encode_obs(obs).repeat(K, 1)  # [K*B, cond]
-        theta_loss = self._flow_losses_with_cond(self.online_actor, online_cond, flat)  # [K*B]
+        noise = self._draw_score_noise(flat)  # None unless shared_score_noise
+        theta_loss = self._flow_losses_with_cond(self.online_actor, online_cond, flat, noise)  # [K*B]
         if not self.reference_relative_score:
             return (-theta_loss).reshape(K, B)
 
@@ -575,7 +618,7 @@ class FlowMILE(BaseAlgorithm):
             raise RuntimeError("reference_relative_score=True requires a frozen rollout_policy.")
         with torch.no_grad():
             ref_cond = self.rollout_policy.encode_obs(obs).repeat(K, 1)
-            ref_loss = self._flow_losses_with_cond(self.rollout_policy, ref_cond, flat)
+            ref_loss = self._flow_losses_with_cond(self.rollout_policy, ref_cond, flat, noise)
         return (ref_loss - theta_loss).reshape(K, B)
 
     def _compute_anchor_loss(
@@ -676,6 +719,7 @@ class FlowMILE(BaseAlgorithm):
         if not rows.any():
             self._last_score_diagnostics = {}
             self._last_probit_diagnostics = {}
+            self._last_row_stats = {}
             self._finalize_proximal_loss({})
             return probs
         probs[rows] = self._compute_intervention_probs_on_rows(
@@ -684,6 +728,11 @@ class FlowMILE(BaseAlgorithm):
             interventions[rows],
             None if rollout_samples is None else rollout_samples[:, rows],
         )
+        # Re-index the per-row diagnostics to the full batch (offline rows stay NaN).
+        for k, v in list(self._last_row_stats.items()):
+            full = torch.full(interventions.shape, float("nan"), device=self.device)
+            full[rows] = v
+            self._last_row_stats[k] = full
         return probs
 
     def _compute_intervention_probs_on_rows(
@@ -758,6 +807,13 @@ class FlowMILE(BaseAlgorithm):
                 rollout_samples = rollout_samples[:, sampled_mask]  # [K, B, H, A] -> [K, B_s, H, A]
             rollout_scores = self._score_stacked_actions(sampled_obs, rollout_samples)  # [K, B_s]
             sampled_baseline = rollout_scores.mean(dim=0)  # [B_s]
+
+        # Per-row diagnostics (detached, NaN where undefined): "w" = the effective BC weight the probit
+        # BCE puts on the row's own action (d BCE / d ell, see below); "rank_acc" = fraction of label-0
+        # siblings the accepted robot action outscores.
+        n_rows = interventions.shape[0] if interventions is not None else None
+        row_w = None if n_rows is None else torch.full((n_rows,), float("nan"), device=self.device)
+        row_rank = None if n_rows is None else torch.full((n_rows,), float("nan"), device=self.device)
 
         # Debug: raw (pre-probit) score means. The sampled rollout baseline E_{a0~pi0} ell(a0,s) is
         # averaged over the rows that use it (label 1 only, when conditioning label 0 on the robot
@@ -838,6 +894,18 @@ class FlowMILE(BaseAlgorithm):
 
         intervention_probs = normal_cdf(probit_arg_marginal).mean(dim=0)  # [B]
 
+        # Label-0 rows with the rollout marginal: BCE = -log(1 - p0), p0 = mean_k Phi(z_k) with
+        # z_k = beta (ell(a_k) - ell(a_r)) - c, so d BCE / d ell(a_r) = -beta mean_k phi(z_k) / (1 - p0):
+        # weighted BC on a_r with weight w0 (exact for normalize_score_gaps=false; else also / std).
+        if pool_marginal_samples is not None and row_w is not None:
+            with torch.no_grad():
+                z0 = probit_arg_marginal[:, robot_mask].detach()  # [K, B_r]
+                p0 = intervention_probs[robot_mask].detach().clamp(EPS, 1.0 - EPS)
+                row_w[robot_mask] = self.probit_scale * _normal_pdf(z0).mean(dim=0) / (1.0 - p0)
+                row_rank[robot_mask] = (
+                    marginal_scores[:, robot_mask].detach() < expected_rollout_score[robot_mask].detach().unsqueeze(0)
+                ).float().mean(dim=0)
+
         if self.condition_intervention_on_action:
             if actions is None or interventions is None:
                 raise ValueError(
@@ -867,6 +935,15 @@ class FlowMILE(BaseAlgorithm):
                 observed_probs = normal_cdf(probit_arg_observed)
                 intervention_probs = intervention_probs.clone()
                 intervention_probs[observed_intervention_mask] = observed_probs[observed_intervention_mask]
+                # Label 1: BCE = -log Phi(z1) => BC weight on a_h is beta phi(z1) / Phi(z1) (inverse Mills).
+                if row_w is not None:
+                    with torch.no_grad():
+                        z1 = probit_arg_observed[observed_intervention_mask].detach()
+                        row_w[observed_intervention_mask] = (
+                            self.probit_scale * _normal_pdf(z1) / normal_cdf(z1).clamp_min(EPS)
+                        )
+
+        self._last_row_stats = {} if row_w is None else {"w": row_w, "rank_acc": row_rank}
 
         self._finalize_proximal_loss(proximal_terms)
         return intervention_probs.clamp(EPS, 1.0 - EPS)
@@ -892,6 +969,14 @@ class FlowMILE(BaseAlgorithm):
         global_cond = self.online_actor.encode_obs(selected_obs)
         v_pred = self.online_actor.predict_velocity(x_t, t, global_cond)
         return F.mse_loss(v_pred, target), v_pred.mean()
+
+    def _pre_intervention_mask(self, batch: dict, interventions: torch.Tensor) -> torch.Tensor:
+        """``[B]`` bool: label-0 rows whose info carries the HITL loop's ``pre_intervention`` flag."""
+        info = batch.get("info")
+        if not isinstance(info, (list, tuple)) or len(info) != interventions.shape[0]:
+            return torch.zeros_like(interventions, dtype=torch.bool)
+        flags = [bool(d.get(PRE_INTERVENTION_INFO_KEY, False)) if isinstance(d, dict) else False for d in info]
+        return torch.tensor(flags, dtype=torch.bool, device=interventions.device) & (interventions < 0.5)
 
     @staticmethod
     def _index_obs(obs: Union[dict, torch.Tensor], mask: torch.Tensor) -> Union[dict, torch.Tensor]:
@@ -942,6 +1027,11 @@ class FlowMILE(BaseAlgorithm):
         # Fraction of the probit baseline that used stored collection-time pools (vs fresh fallback);
         # only meaningful when use_stored_rollout_samples=True.
         stored_sample_fracs = []
+        # Pre-intervention diagnostics: effective BC weight, sibling-rank accuracy and p(nu=1) split
+        # into label-0 rows inside / outside the pre-takeover window, plus label-1 rows.
+        row_diag = {k: [] for k in (
+            "w_policy", "w_pre", "w_human", "rank_acc_policy", "rank_acc_pre", "iprob_pre", "pre_frac",
+        )}
 
         gradient_steps = int(self.config.num_updates_per_train_step)
 
@@ -1016,10 +1106,14 @@ class FlowMILE(BaseAlgorithm):
                 self._last_score_diagnostics.get("rollout_marginal_score_mean", np.nan)
             )
 
-            if online_mask.any():
+            # Label-0 rows inside the pre-takeover window (flag written by the HITL loop) are dropped
+            # from the BCE when pre_intervention_window > 0: "accepted" is a noisy label there.
+            pre_mask = self._pre_intervention_mask(batch, interventions)
+            bce_mask = online_mask & ~pre_mask if self.pre_intervention_window > 0 else online_mask
+            if bce_mask.any():
                 intervention_loss = F.binary_cross_entropy(
-                    intervention_probs[online_mask],
-                    interventions[online_mask],
+                    intervention_probs[bce_mask],
+                    interventions[bce_mask],
                 )
             else:
                 intervention_loss = torch.zeros((), device=self.device)
@@ -1066,6 +1160,16 @@ class FlowMILE(BaseAlgorithm):
             iprob_human_means.append(iprob[human_mask].mean().item() if human_mask.any() else np.nan)
             if self.use_stored_rollout_samples:
                 stored_sample_fracs.append(self._last_stored_sample_frac)
+            nonpre_policy = policy_mask & ~pre_mask
+            pre_policy = policy_mask & pre_mask
+            row_diag["pre_frac"].append(pre_policy.float().sum().item() / max(policy_mask.sum().item(), 1))
+            row_diag["iprob_pre"].append(iprob[pre_policy].mean().item() if pre_policy.any() else np.nan)
+            rs = self._last_row_stats
+            for name, mask in (("policy", nonpre_policy), ("pre", pre_policy), ("human", human_mask)):
+                if "w" in rs and mask.any():
+                    row_diag[f"w_{name}"].append(torch.nanmean(rs["w"][mask]).item())
+                if f"rank_acc_{name}" in row_diag and "rank_acc" in rs and mask.any():
+                    row_diag[f"rank_acc_{name}"].append(torch.nanmean(rs["rank_acc"][mask]).item())
 
             if action_mask.any():
                 expert_action_means.append(actions[action_mask].mean().item())
@@ -1153,6 +1257,12 @@ class FlowMILE(BaseAlgorithm):
             # nonintervention_robot_score_mean, i.e. accepted actions score above their siblings.
             "rollout_marginal_score_mean": float(np.nanmean(rollout_marginal_score_means)) if np.any(~np.isnan(rollout_marginal_score_means)) else float("nan"),
         }
+        # w_*: effective BC weight the probit BCE puts on the row's own action (x lambda_intervention for
+        # the total-loss weight); policy = label-0 outside the pre-takeover window, pre = inside it.
+        # rank_acc_*: fraction of sibling chunks the accepted robot action outscores (0.5 = no signal).
+        for k, v in row_diag.items():
+            if v and np.any(~np.isnan(v)):
+                metrics_dict[k] = float(np.nanmean(v))
         # Fraction of the probit baseline that used stored collection-time pools (only when the option
         # is on), over the online rows the probit uses (offline rows are skipped); < 1.0 only when an
         # online transition has no pool (e.g. loaded from a file written without them).

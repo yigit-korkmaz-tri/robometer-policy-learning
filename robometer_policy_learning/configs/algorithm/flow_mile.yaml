@@ -36,6 +36,8 @@ detach_rollout_marginal: false
 # Flow-MILE specific (flow-matching-loss log-prob proxy)
 score_monte_carlo_samples: 1           # flow-matching (t, x0) samples used to estimate ell(a, s)
 reference_relative_score: true        # use loss_0 - loss_theta instead of -loss_theta (needs rollout policy)
+shared_score_noise: false             # [reference_relative] score online + reference on the same (t, x0) draws (variance reduction)
+pre_intervention_window: 0            # drop label-0 rows within W steps before a takeover from the probit BCE (0 = off)
 
 # Collection-time rollout samples for the probit baseline (iterative-setting fix): store a pool of
 # rollout chunks per state at its collection round, randomly subsample instead of sampling the

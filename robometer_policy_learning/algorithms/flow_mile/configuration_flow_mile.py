@@ -98,6 +98,21 @@ class FlowMILEConfig(BaseAlgorithmConfig):
     # If True, use the reference-relative score ell_{theta,0} = loss_0 - loss_theta (online vs.
     # frozen rollout policy) instead of the plain score -loss_theta. Requires a rollout_policy.
     reference_relative_score: bool = True
+    # [reference_relative_score only] true => the online and the frozen reference velocity fields are
+    # scored on the SAME (t, x0) draws (common random numbers). ell = loss_0 - loss_theta is then a
+    # paired difference: the (t, x0) noise that both losses share cancels instead of adding up, so the
+    # per-sample score variance (which otherwise swamps the probit gap and pins Phi near 0.5) drops a lot.
+    # The estimator stays unbiased; only its variance changes.
+    shared_score_noise: bool = False
+
+    # ----- Pre-intervention window (reaction-delay label noise) -----
+    # Label-0 (accepted) rows within this many steps before the onset of a human takeover are dropped
+    # from the intervention BCE (but still scored, for diagnostics). The human was already reacting to
+    # those steps, so "accepted" is a noisy label exactly where the probit would flag the action as risky
+    # and the label-0 BCE would reinforce it hardest (SIRIUS gives them weight 0 for the same reason).
+    # The flag is written to each transition's info by the HITL loop (scripts/train_hitl.py).
+    # 0 disables it.
+    pre_intervention_window: int = 0
 
     # ----- Collection-time (offline) rollout samples for the probit baseline -----
     # When True, the rollout-policy samples used for the probit baseline E_{a0~pi0} ell(a0,s) are NOT
