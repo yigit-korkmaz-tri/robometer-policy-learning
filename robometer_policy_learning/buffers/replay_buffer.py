@@ -184,6 +184,56 @@ class ReplayBuffer(BaseReplayBuffer):
         self._episode_steps.clear()
         self._epoch_orders.clear()  # a refill can reproduce the old (size, write_pos) epoch key
 
+    def save_state(self, path: str) -> None:
+        """Pickle the stored transitions (insertion order) so a resumed run can restore them.
+
+        Resuming SAC/RLPD from a checkpoint with an EMPTY online buffer collapses the policy (the
+        critic refits to a few thousand fresh, mostly-successful transitions and the actor exploits
+        its errors), so resumable runs need the buffer too. Written to ``path + ".tmp"`` and renamed,
+        so a crash mid-write never leaves a truncated file in place of the previous one.
+        """
+        import os
+        import pickle
+
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        transitions = self.get_all_transitions()
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            pickle.dump({"version": 1, "transitions": transitions}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, path)
+
+    def load_state(self, path: str) -> int:
+        """Restore transitions written by :meth:`save_state` (replacing the current contents).
+
+        Transitions are placed directly (bypassing ``add``) because they were stored after
+        pre-transforms ran; post-transforms (e.g. the success bonus) still apply at sample time.
+        If more were saved than ``capacity`` holds, the most recent ones are kept.
+
+        Returns:
+            The largest stored ``episode_id`` (-1 if none), so the caller can continue numbering
+            new episodes after it instead of colliding with the restored (episode_id, step) index.
+        """
+        import pickle
+
+        with open(path, "rb") as f:
+            state = pickle.load(f)
+        transitions = state["transitions"][-self.capacity :]
+        self.clear()
+        max_episode_id = -1
+        for pos, t in enumerate(transitions):
+            self.buffer[pos] = t
+            if t.episode_id is not None and t.step_in_episode is not None:
+                self._transition_index[(t.episode_id, t.step_in_episode)] = pos
+                self._episode_steps.setdefault(t.episode_id, {})[t.step_in_episode] = pos
+            if isinstance(t.episode_id, (int, np.integer)):
+                max_episode_id = max(max_episode_id, int(t.episode_id))
+        self._size = len(transitions)
+        self._write_pos = self._size % self.capacity
+        # Chunk/boundary caches describe the old contents; force a rebuild on next use.
+        self._cached_boundaries = None
+        self._valid_chunk_starts = None
+        return max_episode_id
+
     def get_contiguous_chunks(self, chunk_size: int, max_chunks: int):
         """Return contiguous chunks that correctly handle interleaved episodes.
 

@@ -107,6 +107,27 @@ class BaseAlgorithm(abc.ABC):
                 file_path = os.path.join(load_dir, f"{component}.pt")
                 # Load the component
                 loaded_component = torch.load(file_path, map_location="cpu", weights_only=False)
+                current_component = getattr(self, component)
+
+                # Load IN PLACE when the live component has the same type. Replacing the object (the
+                # setattr fallback below) breaks every outside reference: the runner / rollout worker /
+                # eval keep acting with the fresh actor, and an unpickled optimizer is bound to its own
+                # orphan copies of the parameters, so a resumed run neither uses nor trains the
+                # checkpoint.
+                if isinstance(current_component, (torch.nn.Module, torch.optim.Optimizer)) and type(
+                    current_component
+                ) is type(loaded_component):
+                    current_component.load_state_dict(loaded_component.state_dict())
+                    continue
+                # Same for bare tensors (e.g. SAC's log_ent_coef, which ent_coef_optimizer is bound to).
+                if (
+                    isinstance(current_component, torch.Tensor)
+                    and isinstance(loaded_component, torch.Tensor)
+                    and current_component.shape == loaded_component.shape
+                ):
+                    with torch.no_grad():
+                        current_component.copy_(loaded_component)
+                    continue
 
                 # Move to the same device as the current component if it's a model
                 if hasattr(loaded_component, "parameters"):
@@ -126,4 +147,5 @@ class BaseAlgorithm(abc.ABC):
             training_state = json.load(f)
             self.step_counter = training_state["step"]
             if training_state["log_ent_coef"] is not None and hasattr(self, "log_ent_coef"):
-                self.log_ent_coef.data = torch.tensor(training_state["log_ent_coef"])
+                with torch.no_grad():  # in place: keeps the tensor ent_coef_optimizer holds (and its device)
+                    self.log_ent_coef.fill_(training_state["log_ent_coef"])

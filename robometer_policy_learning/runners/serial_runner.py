@@ -43,6 +43,8 @@ class SerialRunner:
         save_buffer_image_keys: list = None,
         save_buffer_dir: str = "replay_buffers",
         train_after_episode: bool = False,
+        resume_buffer=None,
+        resume_buffer_interval: int = 0,
     ):
         """
         Args:
@@ -104,6 +106,12 @@ class SerialRunner:
         self.save_buffer_dir = save_buffer_dir
         self._last_buffer_save_steps = 0
         self.train_after_episode = train_after_episode
+        # Resumable runs: pickle `resume_buffer` (the ONLINE buffer -- demos are reloaded from the
+        # dataset) to <save_dir>/replay_buffer.pkl at checkpoint saves at least this many env steps
+        # apart, and at the end. One file, overwritten; replay_buffer.json names the matching checkpoint.
+        self.resume_buffer = resume_buffer
+        self.resume_buffer_interval = int(resume_buffer_interval or 0)
+        self._last_resume_buffer_save_steps = 0
         
         if self.save_buffer_on_exit or self.save_buffer_every > 0:
             os.makedirs(self.save_buffer_dir, exist_ok=True)
@@ -361,6 +369,12 @@ class SerialRunner:
                         },
                     )
                     last_save_steps = self.total_env_steps
+                    if (
+                        self.resume_buffer_interval > 0
+                        and self.total_env_steps - self._last_resume_buffer_save_steps >= self.resume_buffer_interval
+                    ):
+                        self._save_resume_buffer(tag=self.total_env_steps)
+                        self._last_resume_buffer_save_steps = self.total_env_steps
 
                 # Periodic buffer saving (overwrites same file each time)
                 if self.save_buffer_every > 0:
@@ -383,6 +397,9 @@ class SerialRunner:
                         "algo_step": getattr(self.algorithm, "step_counter", None),
                     },
                 )
+
+                if self.resume_buffer_interval > 0:
+                    self._save_resume_buffer(tag="final")
 
             # Final buffer save at the end (unique filename with timestamp)
             if self.save_buffer_on_exit:
@@ -539,6 +556,28 @@ class SerialRunner:
         """Public method to save buffer (can be called from signal handler)."""
         if self.save_buffer_on_exit and self.buffer is not None and len(self.buffer) > 0:
             self._save_buffer(tag="signal_exit", use_timestamp=True)
+
+    def _save_resume_buffer(self, tag) -> None:
+        """Save the online buffer next to the checkpoints, recording which checkpoint it matches."""
+        if self.save_dir is None or self.resume_buffer is None or not hasattr(self.resume_buffer, "save_state"):
+            return
+        import json
+        import time
+
+        path = os.path.join(self.save_dir, "replay_buffer.pkl")
+        t0 = time.perf_counter()
+        try:
+            self.resume_buffer.save_state(path)
+            with open(os.path.join(self.save_dir, "replay_buffer.json"), "w") as f:
+                json.dump(
+                    {"checkpoint": str(tag), "env_steps": self.total_env_steps, "size": len(self.resume_buffer)}, f
+                )
+            loguru_logger.info(
+                f"Saved online replay buffer ({len(self.resume_buffer)} transitions, checkpoint {tag}) to {path} "
+                f"in {time.perf_counter() - t0:.1f}s"
+            )
+        except Exception as e:  # never kill a multi-day run over a buffer save
+            loguru_logger.error(f"Failed to save replay buffer to {path}: {e}")
 
     def _save_checkpoint(self, tag, metadata: dict | None = None) -> None:
         """Save algorithm state and log as an artifact if a logger is available."""

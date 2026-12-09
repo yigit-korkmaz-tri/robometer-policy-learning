@@ -168,3 +168,55 @@ class TestClear:
         assert filled_replay_buffer.is_empty()
         assert filled_replay_buffer._write_pos == 0
         assert len(filled_replay_buffer._transition_index) == 0
+
+
+# ---------------------------------------------------------------------------
+# save_state / load_state (resumable runs)
+# ---------------------------------------------------------------------------
+
+class TestSaveLoadState:
+    def _fill(self, buf, n_episodes, steps):
+        for ep in range(n_episodes):
+            for t in range(steps):
+                buf.add(**make_transition_kwargs(episode_id=ep, step=t))
+
+    def test_roundtrip_preserves_order_and_index(self, tmp_path):
+        src = ReplayBuffer(capacity=100)
+        self._fill(src, n_episodes=3, steps=5)
+        path = str(tmp_path / "rb.pkl")
+        src.save_state(path)
+
+        dst = ReplayBuffer(capacity=100)
+        max_ep = dst.load_state(path)
+        assert max_ep == 2
+        assert len(dst) == 15
+        got = [(t.episode_id, t.step_in_episode) for t in dst.get_all_transitions()]
+        want = [(t.episode_id, t.step_in_episode) for t in src.get_all_transitions()]
+        assert got == want
+        assert dst._transition_index[(1, 3)] == 8
+        # New adds land after the restored data.
+        dst.add(**make_transition_kwargs(episode_id=max_ep + 1, step=0))
+        assert len(dst) == 16
+        assert dst.get_all_transitions()[-1].episode_id == 3
+
+    def test_wrapped_source_saved_in_insertion_order(self, tmp_path):
+        src = ReplayBuffer(capacity=4)
+        for i in range(6):  # wraps: keeps steps 2..5
+            src.add(**make_transition_kwargs(episode_id=0, step=i))
+        path = str(tmp_path / "rb.pkl")
+        src.save_state(path)
+        dst = ReplayBuffer(capacity=4)
+        dst.load_state(path)
+        assert [t.step_in_episode for t in dst.get_all_transitions()] == [2, 3, 4, 5]
+
+    def test_load_into_smaller_capacity_keeps_most_recent(self, tmp_path):
+        src = ReplayBuffer(capacity=10)
+        self._fill(src, n_episodes=1, steps=10)
+        path = str(tmp_path / "rb.pkl")
+        src.save_state(path)
+        dst = ReplayBuffer(capacity=4)
+        dst.load_state(path)
+        assert len(dst) == 4
+        assert [t.step_in_episode for t in dst.get_all_transitions()] == [6, 7, 8, 9]
+        dst.add(**make_transition_kwargs(episode_id=1, step=0))  # full: overwrites the oldest
+        assert [t.step_in_episode for t in dst.get_all_transitions()] == [7, 8, 9, 0]

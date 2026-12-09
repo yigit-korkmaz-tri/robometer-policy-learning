@@ -27,6 +27,12 @@ env:
   dino_image_keys: null
   # The env always renders cameras; drop them so the actor/critic see only `state`.
   extra_keys_to_drop: ["agentview_image", "robot0_eye_in_hand_image", "prompt", "language"]
+  # false => the TRAINING env skips camera rendering (faster; images are dropped above anyway).
+  # The eval env always renders so eval videos work. Doesn't change `state`.
+  render_cameras: true
+  # robomimic env reward: true = robosuite dense shaping, false = sparse 1-on-success. Pair false with
+  # a sparse-reward offline dataset (low_dim_converted.hdf5, not *_dense.hdf5) for RLPD.
+  use_dense_reward: true
   success_bonus_amount: 0.0
 
 # Training configuration
@@ -40,6 +46,13 @@ training:
   load_dir: null
   save_interval: 50000
   continue_training: false
+  # Resumable runs: pickle the ONLINE replay buffer to <save_dir>/replay_buffer.pkl at checkpoint saves
+  # at least this many env steps apart (0 = off), plus at the end. Resuming SAC/RLPD with an empty buffer
+  # collapses the policy, so set this on any run you may want to extend. ~1M low-dim transitions ~ 1-2 GB.
+  save_buffer_interval: 0
+  # Path to a replay_buffer.pkl to restore into the online buffer (pair with load_dir=<matching checkpoint>;
+  # replay_buffer.json next to it names that checkpoint).
+  load_buffer_path: null
   seed: 0
 
 # Replay buffer configuration

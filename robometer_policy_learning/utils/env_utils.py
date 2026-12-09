@@ -81,6 +81,8 @@ def _make_env(
     dino_image_keys: Optional[List[str]] = None,
     seed: Optional[int] = None,
     dataset_path: Optional[str] = None,
+    render_cameras: bool = True,
+    use_dense_reward: bool = True,
 ) -> gym.Env:
     """
     Internal helper to create a single environment (vectorized or not) with appropriate wrappers.
@@ -211,6 +213,8 @@ def _make_env(
             terminate_on_success=terminate_on_success,
             chunk_size=chunk_size,
             n_action_steps=n_action_steps,
+            render_cameras=render_cameras,
+            use_dense_reward=use_dense_reward,
         )
     elif "robosuite" in env_name.lower():
         # Expected format: "robosuite/<TaskName>" (robot is always a Franka Panda).
@@ -300,6 +304,8 @@ def make_env(
     dino_image_keys: Optional[List[str]] = None,
     seed: Optional[int] = None,
     dataset_path: Optional[str] = None,
+    train_render_cameras: bool = True,
+    use_dense_reward: bool = True,
 ) -> Tuple[gym.Env, gym.Env]:
     """
     Create training and evaluation environments with appropriate wrappers.
@@ -318,6 +324,10 @@ def make_env(
         n_action_steps: Number of actions executed open-loop per predicted chunk before
             replanning (<= chunk_size; only used when chunk_size is set)
         dataset_path: Path to a robomimic ``.h5`` dataset (required for robomimic envs)
+        train_render_cameras: robomimic only; False skips camera rendering in the TRAINING env (the
+            eval env always renders, so eval videos still work)
+        use_dense_reward: robomimic only; robosuite reward shaping (True) vs sparse 0/1 success reward
+            (False), for both the training and eval envs
     Returns:
         Tuple of (training_env, eval_env)
     """
@@ -339,6 +349,8 @@ def make_env(
         dino_image_keys=dino_image_keys,
         seed=seed,
         dataset_path=dataset_path,
+        render_cameras=train_render_cameras,
+        use_dense_reward=use_dense_reward,
     )
 
     # Create evaluation environment (non-vectorized)
@@ -359,6 +371,7 @@ def make_env(
         dino_image_keys=dino_image_keys,
         seed=seed,
         dataset_path=dataset_path,
+        use_dense_reward=use_dense_reward,
     )
 
     return train_env, eval_env

@@ -498,7 +498,12 @@ class BatchEvaluationWorker(EvaluationWorker):
             n_exec = int(getattr(self.eval_env, "n_action_steps", 1) or 1)
             adim = int(np.prod(self.eval_env.single_action_space.shape))
             chunk_buf = np.zeros((K, n_exec, adim), dtype=np.float32)
-            chunk_pos = np.full(K, n_exec, dtype=np.int64)  # >= n_exec => refill on first real step
+            chunk_pos = np.full(K, n_exec, dtype=np.int64)  # >= chunk_len => refill on first real step
+            # Actions each env executes from its current chunk: n_exec, or fewer when the actor predicts
+            # shorter chunks than the env's n_action_steps (e.g. a single-step RL expert evaluated in a
+            # chunked student's env). Without this, numpy broadcasts a 1-action prediction across the
+            # whole buffer and the action is repeated open-loop n_exec times.
+            chunk_len = np.full(K, n_exec, dtype=np.int64)
         total = 0
 
         while (completed < quota).any() and total < step_cap:
@@ -520,10 +525,11 @@ class BatchEvaluationWorker(EvaluationWorker):
                 # Refill only the envs whose own chunk is exhausted (on a real step); the rest keep
                 # executing their existing open-loop chunk. act() is still batched over all envs (same
                 # call frequency), but fresh chunks are adopted ONLY by the needy envs.
-                need = real & (chunk_pos >= n_exec)
+                need = real & (chunk_pos >= chunk_len)
                 if need.any():
                     pred = self._act_batched(actor, obs).reshape(K, -1, adim)[:, :n_exec, :]
-                    chunk_buf[need] = pred[need]
+                    chunk_buf[need, : pred.shape[1]] = pred[need]
+                    chunk_len[need] = pred.shape[1]
                     chunk_pos[need] = 0
                 actions = np.zeros((K, adim), dtype=np.float32)
                 ridx = np.nonzero(real)[0]  # reset-step envs keep the dummy 0 action (env ignores it)

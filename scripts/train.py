@@ -361,6 +361,17 @@ def main(cfg: DictConfig):
         )
         logger.info(f"Rollout worker: {rollout_worker.num_envs} environments")
 
+        # Restore the online replay buffer of the run being resumed (written by
+        # training.save_buffer_interval). Without it a resumed SAC/RLPD run collapses.
+        load_buffer_path = OmegaConf.select(cfg, "training.load_buffer_path", default=None)
+        if load_buffer_path:
+            max_episode_id = online_buffer.load_state(load_buffer_path)
+            # Continue episode numbering after the restored ones so (episode_id, step) keys don't collide.
+            rollout_worker.total_episodes = max_episode_id + 1
+            logger.info(f"Restored {len(online_buffer)} online transitions from {load_buffer_path}")
+            if not cfg.training.load_dir:
+                logger.warning("training.load_buffer_path is set without training.load_dir: weights start fresh.")
+
         # Create and run serial runner
         runner = SerialRunner(
             env=env,
@@ -379,6 +390,8 @@ def main(cfg: DictConfig):
             eval_on_first_step=cfg.eval.eval_on_first_step,
             save_dir=save_dir,
             save_interval=cfg.training.save_interval,
+            resume_buffer=online_buffer,
+            resume_buffer_interval=OmegaConf.select(cfg, "training.save_buffer_interval", default=0),
         )
 
         rprint(f"Starting training for {cfg.training.num_rollouts} rollouts...")

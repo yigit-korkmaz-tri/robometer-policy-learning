@@ -909,6 +909,8 @@ def setup_training(
             terminate_on_success=True,
             seed=cfg.training.seed,
             dataset_path=getattr(cfg.env, "h5_dataset_path", None),
+            train_render_cameras=bool(cfg.env.get("render_cameras", True)),
+            use_dense_reward=bool(cfg.env.get("use_dense_reward", True)),
         )
 
         # Get action and observation spaces

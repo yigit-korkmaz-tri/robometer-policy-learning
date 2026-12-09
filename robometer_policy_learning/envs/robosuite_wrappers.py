@@ -75,8 +75,12 @@ class RobosuiteObsWrapper(gym.Wrapper):
         flip_images: bool = True,
         image_obs_key: str = "image",
         wrist_obs_key: str = "wrist_image",
+        render_cameras: bool = True,
     ):
         super().__init__(env)
+        # render_cameras=False: the base env was built with use_camera_obs=False, so the obs (and
+        # observation_space) carry only `state` -- for low-dim training, where images are dropped anyway.
+        self.render_cameras = render_cameras
         self.image_size = image_size
         self.camera_name = camera_name
         self.wrist_camera_name = wrist_camera_name
@@ -91,12 +95,14 @@ class RobosuiteObsWrapper(gym.Wrapper):
         sample = self.env.observation_spec()
 
         self._image_key = f"{camera_name}_image"
-        assert self._image_key in sample, (
+        assert not render_cameras or self._image_key in sample, (
             f"Camera '{camera_name}' not in robosuite obs (keys: {list(sample.keys())}). "
             "Pass the matching camera_name / camera_names to suite.make."
         )
         self._wrist_image_key = f"{wrist_camera_name}_image" if wrist_camera_name else None
-        self._has_wrist = self._wrist_image_key is not None and self._wrist_image_key in sample
+        self._has_wrist = (
+            render_cameras and self._wrist_image_key is not None and self._wrist_image_key in sample
+        )
 
         # State is the concatenation of the requested proprio keys (+ object-state if full state).
         self._state_keys: List[str] = [k for k in proprio_keys if k in sample]
@@ -110,10 +116,11 @@ class RobosuiteObsWrapper(gym.Wrapper):
 
         spaces = {
             "state": gym.spaces.Box(low=-np.inf, high=np.inf, shape=(state_dim,), dtype=np.float32),
-            self.image_obs_key: gym.spaces.Box(
-                low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
-            ),
         }
+        if render_cameras:
+            spaces[self.image_obs_key] = gym.spaces.Box(
+                low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
+            )
         if self._has_wrist:
             spaces[self.wrist_obs_key] = gym.spaces.Box(
                 low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
@@ -135,10 +142,9 @@ class RobosuiteObsWrapper(gym.Wrapper):
         state = np.concatenate(
             [np.asarray(raw_obs[k], dtype=np.float32).reshape(-1) for k in self._state_keys]
         ).astype(np.float32)
-        obs = {
-            "state": state,
-            self.image_obs_key: self._format_image(raw_obs[self._image_key]),
-        }
+        obs = {"state": state}
+        if self.render_cameras:
+            obs[self.image_obs_key] = self._format_image(raw_obs[self._image_key])
         if self._has_wrist:
             obs[self.wrist_obs_key] = self._format_image(raw_obs[self._wrist_image_key])
         return obs
@@ -368,6 +374,7 @@ def setup_robomimic_env(
     async_context: str = "spawn",
     async_shared_memory: bool = True,
     use_dataset_scene: bool = True,
+    render_cameras: bool = True,
 ) -> Tuple[gym.vector.VectorEnv, List[str]]:
     """
     Create a vectorized robosuite environment reconstructed from a robomimic dataset.
@@ -402,6 +409,8 @@ def setup_robomimic_env(
         wrist_camera_name: eye-in-hand camera used for ``wrist_image`` (None to disable).
         language_instruction: override the natural-language instruction. Defaults to the
             best-effort mapping in ``ROBOSUITE_TASK_TO_LANG`` keyed by the dataset env name.
+        render_cameras: render camera images (False => obs carry only ``state``; for low-dim
+            training, where the images would be dropped anyway).
 
     Returns:
         env: vectorized gymnasium environment.
@@ -446,7 +455,9 @@ def setup_robomimic_env(
         dict(
             has_renderer=False,
             has_offscreen_renderer=True,
-            use_camera_obs=True,
+            # Rendering both cameras every step is a large share of a low-dim run's env time, and
+            # low-dim configs drop the images anyway; render_cameras=False skips it (state unchanged).
+            use_camera_obs=render_cameras,
             use_object_obs=True,
             camera_names=camera_names,
             camera_heights=image_size,
@@ -494,6 +505,7 @@ def setup_robomimic_env(
                 # observations align with the converted offline dataset.
                 image_obs_key=image_obs_key,
                 wrist_obs_key=wrist_obs_key,
+                render_cameras=render_cameras,
             )
 
             if dinov2_model is not None:
