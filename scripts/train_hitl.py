@@ -122,6 +122,7 @@ import cv2  # noqa: F401  (import order matters; keep above torch)
 
 import copy
 from datetime import datetime
+from typing import Optional
 
 import numpy as np
 import torch
@@ -225,6 +226,58 @@ def _resolve_checkpoint_dir(load_dir: str, checkpoint=None) -> str:
         numeric = [d for d in steps if d.isdigit()]
         chosen = max(numeric, key=int) if numeric else sorted(steps)[-1]
     return os.path.join(ckpt_root, chosen)
+
+
+# Env obs key carrying the toggle-mode expert's own raw state when its low-dim obs differ from the policy's.
+EXPERT_STATE_KEY = "expert_state"
+
+
+def _toggle_expert_obs(cfg: DictConfig) -> Optional[dict]:
+    """Decide how a toggle-mode expert must be fed, from its pretraining config.
+
+    Returns None when the expert sees the same obs as the policy (same ``use_full_state`` and
+    low-dim normalization), else ``{"full_state": bool}``: the HITL env then also emits the
+    expert's RAW state under ``EXPERT_STATE_KEY`` and the expert reads that instead of the
+    policy's (possibly z-scored, possibly proprio-only) ``state``. E.g. an image Can policy
+    (use_full_state=false, normalize_lowdim_obs=true) with a full-state RL expert.
+    """
+    expert_dir = OmegaConf.select(cfg, "hitl.expert_load_dir", default=None)
+    if not expert_dir:
+        return None
+    # expert_load_dir is a run dir, or (backward compat) a checkpoint dir <run>/checkpoints/<step>.
+    candidates = [expert_dir, os.path.join(expert_dir, os.pardir, os.pardir)]
+    cfg_paths = [os.path.join(d, ".hydra", "config.yaml") for d in candidates]
+    cfg_path = next((c for c in cfg_paths if os.path.exists(c)), None)
+    if cfg_path is None:
+        logger.warning(
+            f"No .hydra/config.yaml for the expert under {expert_dir}: cannot check its obs, assuming they "
+            "match the policy's (copy the expert run's .hydra/ alongside its checkpoint to enable the check)."
+        )
+        return None
+    ecfg = OmegaConf.load(cfg_path)
+    policy_full = bool(OmegaConf.select(cfg, "env.use_full_state", default=False))
+    policy_norm = bool(OmegaConf.select(cfg, "training.normalize_lowdim_obs", default=False) or False)
+    expert_full = bool(OmegaConf.select(ecfg, "env.use_full_state", default=False))
+    expert_norm = bool(OmegaConf.select(ecfg, "training.normalize_lowdim_obs", default=False) or False)
+    if expert_full == policy_full and expert_norm == policy_norm:
+        return None
+    if expert_norm:
+        raise NotImplementedError(
+            f"Toggle expert ({cfg_path}) normalizes its low-dim obs but the policy's obs differ from it; "
+            "feeding it would need the expert's dataset stats. Use an expert trained on raw state."
+        )
+    expert_drop = set(OmegaConf.select(ecfg, "env.extra_keys_to_drop", default=[]) or [])
+    if not {"agentview_image", "robot0_eye_in_hand_image"} <= expert_drop:
+        raise NotImplementedError(
+            f"Toggle expert ({cfg_path}) uses image obs and its low-dim obs differ from the policy's; only "
+            "low-dim experts can be fed a separate state."
+        )
+    logger.info(
+        f"Toggle expert obs differ from the policy's (expert: use_full_state={expert_full}, normalized={expert_norm}; "
+        f"policy: use_full_state={policy_full}, normalized={policy_norm}). The HITL env also emits the expert's raw "
+        f"state as '{EXPERT_STATE_KEY}' (hidden from the policy and the buffers); the expert reads it as 'state'."
+    )
+    return {"full_state": expert_full}
 
 
 def _run_identity(path) -> str:
@@ -372,6 +425,14 @@ def main(cfg: DictConfig):
     # Keys to drop from stored/observed obs (match what the actor was trained with).
     remove_obs_keys = list(getattr(actor, "remove_obs_keys", None) or OmegaConf.select(cfg, "env.extra_keys_to_drop", default=[]) or [])
 
+    # Toggle-mode expert whose low-dim obs differ from the policy's: the env also emits its raw state.
+    _early_human_mode = str(OmegaConf.select(cfg, "hitl.human_mode", default="real")).lower()
+    expert_obs = (
+        _toggle_expert_obs(cfg) if _early_human_mode == "toggle" and not precollected_hitl_dataset else None
+    )
+    if expert_obs is not None:
+        remove_obs_keys.append(EXPERT_STATE_KEY)  # never shown to the policy or stored
+
     # ---- Single, non-chunked teleop/collection env (the HITL worker manages chunking manually).
     # Autonomous eval uses a separate EvaluationWorker + env (built below) so its videos are logged. ----
     env, _ = setup_robomimic_env(
@@ -384,6 +445,8 @@ def main(cfg: DictConfig):
         terminate_on_success=True,
         chunk_size=None,
         n_action_steps=1,
+        expert_state_key=EXPERT_STATE_KEY if expert_obs is not None else None,
+        expert_full_state=bool(expert_obs and expert_obs["full_state"]),
     )
     action_dim = int(env.single_action_space.shape[0])
     logger.info(f"Control mode: {describe_control_mode(env)}")
@@ -776,6 +839,7 @@ def main(cfg: DictConfig):
             expert_policy=expert_policy,
             intervention_criteria=intervention_criteria,
             expert_teleop=(human_mode == "toggle"),
+            expert_obs_map={"state": EXPERT_STATE_KEY} if expert_obs is not None else None,
             intervention_hold=int(OmegaConf.select(cfg, "hitl.criteria_intervention_hold", default=1)),
             sim_execution_horizon=OmegaConf.select(cfg, "hitl.sim_execution_horizon", default=None),
             enable_render=enable_render,
@@ -795,6 +859,9 @@ def main(cfg: DictConfig):
             record_video=debug,
             video_dir=video_dir,
         )
+
+    if worker is not None and human_mode == "toggle":
+        worker.check_expert_inputs()  # fail now, not at the human's first takeover
 
     # ---- Autonomous eval via BatchEvaluationWorker (separate env so chunked actors execute
     # open-loop; records + logs an eval video each round). The eval env is VECTORIZED with
@@ -830,6 +897,10 @@ def main(cfg: DictConfig):
         chunk_size=chunk_size,
         n_action_steps=n_exec,
         vectorization=eval_vectorization,
+        # Same obs as the HITL env: the expert is evaluated in THIS env on its raw expert_state (no
+        # second env: closing any robosuite env breaks this process's camera rendering).
+        expert_state_key=EXPERT_STATE_KEY if expert_obs is not None else None,
+        expert_full_state=bool(expert_obs and expert_obs["full_state"]),
     )
     eval_worker = BatchEvaluationWorker(
         eval_env=eval_env,
@@ -839,6 +910,7 @@ def main(cfg: DictConfig):
         logger=wandb_logger,
         lowdim_obs_stats=lowdim_stats,
         max_episode_steps=int(cfg.env.max_episode_steps) + 200,
+        drop_obs_keys=[EXPERT_STATE_KEY] if expert_obs is not None else (),
     )
 
     # =====================================================================================
@@ -926,7 +998,10 @@ def main(cfg: DictConfig):
     try:
         if not precollected_hitl_dataset and expert_policy is not None and human_mode in ("simulated", "toggle"):
             logger.info("Evaluating expert policy before training...")
-            eval_metrics = eval_worker.run(expert_policy)
+            eval_metrics = eval_worker.run(
+                expert_policy, obs_map={"state": EXPERT_STATE_KEY} if expert_obs is not None else None
+            )
+            logger.info(f"Expert success rate: {eval_metrics.get('success_rate')}")
         if bool(OmegaConf.select(cfg, "eval.eval_on_first_step", default=True)):
             logger.info("Evaluating initial policy before training...")
             eval_metrics = eval_worker.run(algo.actor)

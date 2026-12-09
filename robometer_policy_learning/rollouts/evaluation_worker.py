@@ -2,7 +2,7 @@ import numpy as np
 import cv2
 import os
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 import torch
 
 from robometer_policy_learning.modules.base.modeling_actor import BaseActor
@@ -398,21 +398,32 @@ class BatchEvaluationWorker(EvaluationWorker):
     interchangeable in the training scripts.
     """
 
-    def __init__(self, *args, max_episode_steps: int = None, **kwargs):
+    def __init__(self, *args, max_episode_steps: int = None, drop_obs_keys=(), **kwargs):
         super().__init__(*args, **kwargs)
+        # Env obs keys the evaluated policy never sees (e.g. a HITL expert's raw state emitted alongside
+        # the policy's obs). run(obs_map=...) instead feeds ONLY the mapped keys, raw.
+        self.drop_obs_keys = set(drop_obs_keys or ())
+        self._obs_map = None
         # Per-wave safety cap so a non-terminating env can't hang the loop. The env should truncate
         # itself at max_episode_steps; add a small margin. Falls back to a large constant if unknown.
         self.max_episode_steps = int(max_episode_steps) if max_episode_steps else None
         self.num_envs = int(getattr(self.eval_env, "num_envs", 1))
 
-    def run(self, actor: BaseActor):
-        """Run vectorized evaluation (+ optional video from env 0) and return metrics."""
+    def run(self, actor: BaseActor, obs_map: Optional[Dict[str, str]] = None):
+        """Run vectorized evaluation (+ optional video from env 0) and return metrics.
+
+        ``obs_map`` {actor obs key: env obs key} evaluates an actor that reads different obs than the
+        env's policy keys -- e.g. a low-dim HITL expert reading the raw ``expert_state`` an image
+        policy's eval env also emits. Mapped obs are fed raw (no low-dim normalization).
+        """
         was_training = actor.training
         actor.eval()
+        self._obs_map = dict(obs_map) if obs_map else None
         try:
             with torch.inference_mode():
                 return self._run_batched(actor)
         finally:
+            self._obs_map = None
             if was_training:
                 actor.train()
 
@@ -446,7 +457,13 @@ class BatchEvaluationWorker(EvaluationWorker):
 
     def _act_batched(self, actor: BaseActor, obs):
         """Batched (num_envs, ...) policy actions as a numpy array (env space)."""
-        obs_device = self._prepare_obs(obs)
+        if self._obs_map is not None:
+            raw = {dst: obs[src] for dst, src in self._obs_map.items()}
+            obs_device = move_to_device(convert_to_tensor(raw), self.device)
+        else:
+            if self.drop_obs_keys and isinstance(obs, dict):
+                obs = {k: v for k, v in obs.items() if k not in self.drop_obs_keys}
+            obs_device = self._prepare_obs(obs)
         action, _ = actor.act(obs_device, deterministic=True)
         return action.detach().cpu().numpy()
 
