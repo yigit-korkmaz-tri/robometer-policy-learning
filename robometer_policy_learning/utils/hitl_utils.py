@@ -426,6 +426,7 @@ class HitlRolloutWorker:
         expert_policy=None,
         intervention_criteria=None,
         expert_teleop: bool = False,
+        expert_obs_map: Optional[Dict[str, str]] = None,
         intervention_hold: int = 1,
         sim_execution_horizon: Optional[int] = None,
         enable_render: bool = True,
@@ -499,6 +500,13 @@ class HitlRolloutWorker:
                 raise ValueError("expert_teleop=True is incompatible with intervention_criteria (simulated mode).")
             if self.expert_policy is None:
                 raise ValueError("expert_teleop=True requires an expert_policy (the frozen policy that acts on takeover).")
+        # expert_obs_map {expert obs key: env obs key}: build the expert's input from these RAW env obs
+        # keys instead of the policy's processed obs, for an expert with different low-dim obs than the
+        # policy (e.g. a full-state, un-normalized RL expert driving an image policy's HITL env). Only
+        # toggle mode: simulated criteria score the expert on the policy's obs.
+        self.expert_obs_map = dict(expert_obs_map) if expert_obs_map else None
+        if self.expert_obs_map is not None and self.simulated:
+            raise NotImplementedError("expert_obs_map is only supported in toggle mode (expert_teleop=True).")
 
         # Intervention-hold: once the criterion triggers, the expert stays in control for this many
         # total steps (trigger + hold-1 follow-ups) before the (possibly expensive) criterion is
@@ -724,6 +732,37 @@ class HitlRolloutWorker:
         if self.sim_execution_horizon is None:
             return int(chunk_len)
         return max(1, min(int(self.sim_execution_horizon), int(chunk_len)))
+
+    def _expert_input(self, obs, obs_t):
+        """The expert's obs tensor dict: the policy's ``obs_t``, or raw env obs remapped by expert_obs_map."""
+        if self.expert_obs_map is None:
+            return obs_t
+        raw = {dst: np.asarray(obs[src], dtype=np.float32) for dst, src in self.expert_obs_map.items()}
+        return move_to_device(convert_to_tensor(raw), self.device)
+
+    def check_expert_inputs(self):
+        """Run the expert once on a fresh env obs, exactly as a takeover would, and check its action.
+
+        Fails fast at startup (instead of at a human's first takeover) when the expert's obs don't match
+        what it was trained on, e.g. a full-state expert fed a proprio-only ``state``. Costs one extra
+        env.reset, which shifts the initial-state sequence of the episodes that follow.
+        """
+        obs = _extract0(self.env.reset()[0])
+        cur = self._prep_obs(obs)
+        obs_t = move_to_device(convert_to_tensor(cur), self.device)
+        expert_in = self._expert_input(obs, obs_t)
+        shapes = {k: tuple(v.shape) for k, v in expert_in.items()}
+        try:
+            chunk = self._expert_chunk(expert_in)
+        except Exception as e:
+            raise RuntimeError(
+                f"The expert {type(self.expert_policy).__name__} failed on the HITL env's obs {shapes}: {e}. Its "
+                "obs probably differ from what it was trained on (check use_full_state / normalize_lowdim_obs of "
+                "the expert vs the policy, and that the expert run's .hydra/config.yaml is present)."
+            ) from e
+        if not np.all(np.isfinite(chunk)):
+            raise RuntimeError(f"The expert produced non-finite actions on the HITL env's obs {shapes}.")
+        logger.info(f"Expert input check passed: obs {shapes} -> action chunk {tuple(chunk.shape)}.")
 
     def _expert_action(self, obs_t):
         """Single (env-space) action from the frozen expert policy (first step if chunked)."""
@@ -977,7 +1016,7 @@ class HitlRolloutWorker:
                     seg_step = 0
                 prev_human = True
                 if held_expert_chunk is None or held_expert_pos >= held_expert_exec_h:
-                    held_expert_chunk = self._expert_chunk(obs_t)
+                    held_expert_chunk = self._expert_chunk(self._expert_input(obs, obs_t))
                     held_expert_exec_h = self._expert_exec_horizon(len(held_expert_chunk))
                     held_expert_pos = 0
                 action = self._fit_action(held_expert_chunk[held_expert_pos])

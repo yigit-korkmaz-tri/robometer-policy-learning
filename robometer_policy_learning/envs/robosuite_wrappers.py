@@ -75,8 +75,15 @@ class RobosuiteObsWrapper(gym.Wrapper):
         flip_images: bool = True,
         image_obs_key: str = "image",
         wrist_obs_key: str = "wrist_image",
+        expert_state_key: Optional[str] = None,
+        expert_full_state: bool = True,
     ):
         super().__init__(env)
+        # expert_state_key: ALSO emit a raw state vector under this key for a frozen expert whose
+        # low-dim obs differ from the policy's (e.g. a full-state RL expert driving an image policy's
+        # HITL env, which only exposes proprio in ``state``). expert_full_state picks whether it
+        # includes object-state. The caller drops the key before the policy / buffer see the obs.
+        self.expert_state_key = expert_state_key
         self.image_size = image_size
         self.camera_name = camera_name
         self.wrist_camera_name = wrist_camera_name
@@ -118,6 +125,12 @@ class RobosuiteObsWrapper(gym.Wrapper):
             spaces[self.wrist_obs_key] = gym.spaces.Box(
                 low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
             )
+        if expert_state_key is not None:
+            self._expert_state_keys = [k for k in proprio_keys if k in sample]
+            if expert_full_state and "object-state" in sample:
+                self._expert_state_keys.append("object-state")
+            expert_dim = int(sum(np.asarray(sample[k]).reshape(-1).shape[0] for k in self._expert_state_keys))
+            spaces[expert_state_key] = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(expert_dim,), dtype=np.float32)
         self.observation_space = gym.spaces.Dict(spaces)
 
         # robosuite action space is symmetric; expose a Box matching action_spec.
@@ -141,6 +154,10 @@ class RobosuiteObsWrapper(gym.Wrapper):
         }
         if self._has_wrist:
             obs[self.wrist_obs_key] = self._format_image(raw_obs[self._wrist_image_key])
+        if self.expert_state_key is not None:
+            obs[self.expert_state_key] = np.concatenate(
+                [np.asarray(raw_obs[k], dtype=np.float32).reshape(-1) for k in self._expert_state_keys]
+            ).astype(np.float32)
         return obs
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):
@@ -365,6 +382,8 @@ def setup_robomimic_env(
     async_context: str = "spawn",
     async_shared_memory: bool = True,
     use_dataset_scene: bool = True,
+    expert_state_key: Optional[str] = None,
+    expert_full_state: bool = True,
 ) -> Tuple[gym.vector.VectorEnv, List[str]]:
     """
     Create a vectorized robosuite environment reconstructed from a robomimic dataset.
@@ -399,6 +418,8 @@ def setup_robomimic_env(
         wrist_camera_name: eye-in-hand camera used for ``wrist_image`` (None to disable).
         language_instruction: override the natural-language instruction. Defaults to the
             best-effort mapping in ``ROBOSUITE_TASK_TO_LANG`` keyed by the dataset env name.
+        expert_state_key: also emit a raw state vector under this key (for a HITL expert whose
+            low-dim obs differ from the policy's); expert_full_state includes object-state in it.
 
     Returns:
         env: vectorized gymnasium environment.
@@ -491,6 +512,8 @@ def setup_robomimic_env(
                 # observations align with the converted offline dataset.
                 image_obs_key=image_obs_key,
                 wrist_obs_key=wrist_obs_key,
+                expert_state_key=expert_state_key,
+                expert_full_state=expert_full_state,
             )
 
             if dinov2_model is not None:
