@@ -29,6 +29,13 @@ is. null (or either label missing) => label-agnostic, so the human share follows
 For MILE-style algorithms this also shifts the probit's class balance (its BCE is unweighted), so the
 learned intervention probabilities are no longer calibrated to the true rate.
 
+``hitl.pure_policy_chunks=true`` (chunked sampling, online buffer) keeps each rollout as one episode
+but only admits chunks that either start on a human step (and may run into the policy steps after the
+takeover, e.g. [H,H,R,R]) or are policy throughout ([R,R,R,R]). A policy-labelled chunk thus never hides
+an upcoming takeover, while human takeovers shorter than the chunk are kept (unlike
+``segment_by_intervention``, with which it cannot be combined). Takeovers with fewer than chunk_size
+steps left before the episode ends still cannot form a chunk.
+
 ``hitl.retrain_from_init=true`` makes each iteration's training phase restart from the initial
 (``load_dir``) weights with a fresh optimizer on the aggregated data, instead of fine-tuning the
 previous iteration's policy. Collection still runs with the previous iteration's trained policy, and
@@ -49,10 +56,25 @@ grows, i.e. after each collection phase.
                      initial (pretrained) policy and use them as the offline anchor. No external demo
                      source is needed: the policy's own successes act as the anti-forgetting anchor.
 
+``hitl.save_round_datasets=true`` writes each round's collected transitions to
+``<output_dir>/round_data/iter_{it}_rollouts.hdf5`` (collect_hitl_rollout.py's schema, so they can be
+replayed below) and the actor that collected them to ``iter_{it}_collection_actor.pt``. On top of the
+schema, each demo stores, per step:
+  * flow policies: the initial noise behind every executed policy chunk. Round 0 (collected by the
+    unmodified ``load_dir`` policy) stores it as ``noise`` / ``chunk_id``, which
+    train_flowdagger_robomimic.py turns into policy samples; later rounds, collected by fine-tuned
+    weights, store ``policy_noise`` / ``policy_chunk_id`` (FlowDAgger uses only their human windows);
+  * flow_mile: ``rollout_samples [N, P, H, A]``, the baseline pool drawn from the round's collection
+    policy at EVERY step (both labels), whether or not this run trains with
+    ``offline_algorithm.use_stored_rollout_samples``.
+
 Alternatively, set ``hitl.precollected_hitl_dataset`` to a HITL HDF5 written by
-``scripts/collect_hitl_rollout.py`` to train on precollected interventions instead of collecting
-online. In that mode online collection is skipped (no expert/criterion/online-rollout worker) and
-``hitl.num_iterations`` must be 1 (a single train phase over the loaded buffer). It is still
+``scripts/collect_hitl_rollout.py`` (or a list of files, e.g. all of a run's ``round_data`` files) to
+train on precollected interventions instead of collecting online. Each file is loaded as one round in
+the order given (so ``hitl.recent_round_ratio`` treats the last as newest) and stored
+``rollout_samples`` pools are restored, so FlowMILE scores each state against the policy that collected
+it rather than the initial policy. In that mode online collection is skipped (no
+expert/criterion/online-rollout worker) and ``hitl.num_iterations`` must be 1 (a single train phase over the loaded buffer). It is still
 compatible with ``offline_mode='warmup'`` (which just loads its demo H5). ``hitl.store_only_human``
 filters the loaded dataset the same way it filters online collection (true => human steps only).
 
@@ -69,8 +91,9 @@ diffusion policies via ``dp`` exactly as they do on Gaussian policies via ``bc``
   * Diffusion MILE: alg.offline_alg_name=diffusion_mile  hitl.store_only_human=false  (DiffusionActor)
   * Flow MILE:      alg.offline_alg_name=flow_mile  hitl.store_only_human=false  (FlowMatchingActor)
   * HG-DAgger:      alg.offline_alg_name=bc|dp  hitl.store_only_human=true
-  * SIRIUS / IWR:   alg.offline_alg_name=bc|dp  hitl.store_only_human=false  hitl.reweighting=sirius|iwr
+  * SIRIUS / IWR:   alg.offline_alg_name=bc|dp|flow  hitl.store_only_human=false  hitl.reweighting=sirius|iwr
                     + offline_algorithm.use_weighted_bc=true (bc) / use_weighted_dp=true (dp)
+                    / use_weighted_fm=true (flow)
 
 ``load_dir`` points at a *pretraining run output directory*. The env / training / model / policy
 config is read from ``load_dir/.hydra/config.yaml`` so it matches the loaded model exactly, and the
@@ -88,6 +111,12 @@ Usage (local machine with a display, keyboard teleop):
     uv run python scripts/train_hitl.py --config-name robomimic_image_hitl \
         load_dir=/path/to/run algorithm@offline_algorithm=bc alg.offline_alg_name=bc \
         hitl.store_only_human=true
+    # save every round's data, then retrain another setting on exactly that data:
+    uv run python scripts/train_hitl.py --config-name robomimic_hitl load_dir=/path/to/run \
+        hitl.save_round_datasets=true
+    uv run python scripts/train_hitl.py --config-name robomimic_hitl load_dir=/path/to/run \
+        hitl.num_iterations=1 \
+        'hitl.precollected_hitl_dataset=[<out>/round_data/iter_0_rollouts.hdf5,<out>/round_data/iter_1_rollouts.hdf5]'
 
 Teleop device is selected by ``teleop.device`` (``keyboard`` or ``spacemouse``); the SpaceMouse
 needs the ``hidapi`` package and a connected 3D mouse. The takeover toggle stays on the keyboard
@@ -105,12 +134,18 @@ Controls:
                 n = skip episode, ESC = quit.
   * SpaceMouse: Tab = take/release control, move/twist the puck to move, left button = toggle gripper,
                 n = skip episode, ESC = quit.
-  * Toggle:     Tab = take/release control (expert drives while taken over), ESC = quit.
-  'n' works for either device, including while the policy is still driving. Taking over keeps a
+  * Toggle:     Tab = take/release control (expert drives while taken over), n = skip episode,
+                ESC = quit.
+  'n' works in every mode, including while the policy is still driving. Taking over keeps a
   closed gripper closed. Motion scale: ``teleop.pos_sensitivity`` / ``teleop.rot_sensitivity``
   (default 1.0). ``teleop.step_fps=<N>`` slows every step (policy and human) to ~N steps/s on screen
   so the human has time to take over and steer (null = full speed; only wall-clock pacing changes,
-  not the sim). ``teleop.cmd_deadzone`` ignores teleop commands smaller than it (sensor drift).
+  not the sim). In toggle mode ``teleop.expert_step_fps=<M>`` paces the expert-driven steps separately
+  (null = use step_fps), so you can slow the correction down to judge when to release.
+  ``teleop.cmd_deadzone`` ignores teleop commands smaller than it (sensor drift).
+  In toggle mode ``hitl.expert_pos_scale`` / ``hitl.expert_rot_scale`` multiply the expert's delta
+  translation / rotation (gripper untouched), e.g. to match the policy's action magnitude. Unlike the
+  fps caps this changes the executed AND stored actions.
 """
 
 import os
@@ -121,9 +156,12 @@ if "MUJOCO_GL" not in os.environ:
 import cv2  # noqa: F401  (import order matters; keep above torch)
 
 import copy
+import random
+import sys
+from collections import OrderedDict
 from datetime import datetime
-from typing import Optional
 
+import h5py
 import numpy as np
 import torch
 from hydra import main as hydra_main
@@ -150,15 +188,22 @@ from robometer_policy_learning.loggers.wandb_logger import WandbLogger
 from robometer_policy_learning.rollouts.evaluation_worker import BatchEvaluationWorker
 from robometer_policy_learning.utils.hitl_utils import (
     HitlRolloutWorker,
+    NoiseRecordingHitlWorker,
     analyze_intervention_segments,
     compute_iwr_weights,
     compute_sirius_weights,
     describe_control_mode,
     get_intervention_criteria,
+    scale_expert,
+    label_action_modes,
     load_precollected_hitl,
 )
 from robometer_policy_learning.utils.training_utils import save_checkpoint
 from robometer_policy_learning.utils.numpy_compat import allow_numpy2_rng_pickles
+
+# collect_hitl_rollout.py's HDF5 writer (the precollected-dataset schema) lives next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from collect_hitl_rollout import EXPERT_STATE_KEY, _read_source_env_args, _toggle_expert_obs, _write_h5
 
 logger = get_logger()
 # Actors trained in the robometer (numpy 2) env pickle an RNG that numpy 1.26 can't rebuild.
@@ -186,6 +231,9 @@ MILE_STYLE_ALGS = {"mile", "diffusion_mile", "flow_mile"}
 LABEL_OFFLINE = 2
 # Robot (autonomous-policy) intervention label — same as the online policy label set by the worker.
 LABEL_ROBOT = 0
+# Per-transition info key of FlowMILE's collection-time baseline pool (FlowMILE.stored_rollout_key); also
+# the per-step dataset name in saved round datasets, restored from there in precollected mode.
+ROLLOUT_SAMPLES_KEY = "rollout_samples"
 
 
 def _load_pretrain_cfg(load_dir: str) -> DictConfig:
@@ -228,58 +276,6 @@ def _resolve_checkpoint_dir(load_dir: str, checkpoint=None) -> str:
     return os.path.join(ckpt_root, chosen)
 
 
-# Env obs key carrying the toggle-mode expert's own raw state when its low-dim obs differ from the policy's.
-EXPERT_STATE_KEY = "expert_state"
-
-
-def _toggle_expert_obs(cfg: DictConfig) -> Optional[dict]:
-    """Decide how a toggle-mode expert must be fed, from its pretraining config.
-
-    Returns None when the expert sees the same obs as the policy (same ``use_full_state`` and
-    low-dim normalization), else ``{"full_state": bool}``: the HITL env then also emits the
-    expert's RAW state under ``EXPERT_STATE_KEY`` and the expert reads that instead of the
-    policy's (possibly z-scored, possibly proprio-only) ``state``. E.g. an image Can policy
-    (use_full_state=false, normalize_lowdim_obs=true) with a full-state RL expert.
-    """
-    expert_dir = OmegaConf.select(cfg, "hitl.expert_load_dir", default=None)
-    if not expert_dir:
-        return None
-    # expert_load_dir is a run dir, or (backward compat) a checkpoint dir <run>/checkpoints/<step>.
-    candidates = [expert_dir, os.path.join(expert_dir, os.pardir, os.pardir)]
-    cfg_paths = [os.path.join(d, ".hydra", "config.yaml") for d in candidates]
-    cfg_path = next((c for c in cfg_paths if os.path.exists(c)), None)
-    if cfg_path is None:
-        logger.warning(
-            f"No .hydra/config.yaml for the expert under {expert_dir}: cannot check its obs, assuming they "
-            "match the policy's (copy the expert run's .hydra/ alongside its checkpoint to enable the check)."
-        )
-        return None
-    ecfg = OmegaConf.load(cfg_path)
-    policy_full = bool(OmegaConf.select(cfg, "env.use_full_state", default=False))
-    policy_norm = bool(OmegaConf.select(cfg, "training.normalize_lowdim_obs", default=False) or False)
-    expert_full = bool(OmegaConf.select(ecfg, "env.use_full_state", default=False))
-    expert_norm = bool(OmegaConf.select(ecfg, "training.normalize_lowdim_obs", default=False) or False)
-    if expert_full == policy_full and expert_norm == policy_norm:
-        return None
-    if expert_norm:
-        raise NotImplementedError(
-            f"Toggle expert ({cfg_path}) normalizes its low-dim obs but the policy's obs differ from it; "
-            "feeding it would need the expert's dataset stats. Use an expert trained on raw state."
-        )
-    expert_drop = set(OmegaConf.select(ecfg, "env.extra_keys_to_drop", default=[]) or [])
-    if not {"agentview_image", "robot0_eye_in_hand_image"} <= expert_drop:
-        raise NotImplementedError(
-            f"Toggle expert ({cfg_path}) uses image obs and its low-dim obs differ from the policy's; only "
-            "low-dim experts can be fed a separate state."
-        )
-    logger.info(
-        f"Toggle expert obs differ from the policy's (expert: use_full_state={expert_full}, normalized={expert_norm}; "
-        f"policy: use_full_state={policy_full}, normalized={policy_norm}). The HITL env also emits the expert's raw "
-        f"state as '{EXPERT_STATE_KEY}' (hidden from the policy and the buffers); the expert reads it as 'state'."
-    )
-    return {"full_state": expert_full}
-
-
 def _run_identity(path) -> str:
     """Machine-independent identity of a run dir for provenance matching.
 
@@ -297,6 +293,25 @@ def _run_identity(path) -> str:
     return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else str(path))
 
 
+def _max_episode_steps(cfg: DictConfig, key: str) -> int:
+    """Episode step cap for the env configured at ``key`` (``hitl.max_episode_steps`` for collection,
+    ``eval.max_episode_steps`` for eval); null => the pretraining run's ``env.max_episode_steps``.
+    """
+    value = OmegaConf.select(cfg, key, default=None)
+    return int(cfg.env.max_episode_steps) if value is None else int(value)
+
+
+def _log_chunk_span_counts(online_buffer, chunk_size, pure_policy_chunks: bool, context: str):
+    """Log how many valid chunk spans start on a human vs a policy step (after pure_policy_chunks filtering)."""
+    if chunk_size is None or not hasattr(online_buffer, "chunk_span_counts"):
+        return
+    counts = online_buffer.chunk_span_counts(int(chunk_size))
+    logger.info(
+        f"[{context}] valid chunk spans (chunk_size={chunk_size}, pure_policy_chunks={pure_policy_chunks}): "
+        f"{counts['human']} human-start, {counts['policy']} policy-start"
+    )
+
+
 def _read_precollected_meta(path: str) -> dict:
     """Return the provenance metadata dict written under ``/meta`` by collect_hitl_rollout.py (or {})."""
     import json
@@ -310,6 +325,52 @@ def _read_precollected_meta(path: str) -> dict:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not read /meta from precollected dataset {path}: {e}")
     return {}
+
+
+class _TransitionList:
+    """Minimal buffer view (``get_all_transitions``) so ``_write_h5`` can write a subset of a buffer."""
+
+    def __init__(self, transitions):
+        self._transitions = list(transitions)
+
+    def get_all_transitions(self):
+        return self._transitions
+
+
+def _save_round_dataset(path, transitions, *, base_policy_noise: bool, meta: dict, **write_kwargs) -> dict:
+    """Write one round's transitions as a precollected HITL HDF5 (collect_hitl_rollout.py's schema).
+
+    On top of that schema, each demo gets these per-step datasets when every step carries them:
+      * the initial flow noise behind each executed policy chunk (zeros + chunk id -1 on human steps).
+        Stored as ``noise`` / ``chunk_id`` only when ``base_policy_noise`` (the round was collected by the
+        unmodified load_dir policy), which is the name train_flowdagger_robomimic.py reads. Later rounds
+        were collected by fine-tuned weights, through which alone their noise reproduces the actions, so
+        they get ``policy_noise`` / ``policy_chunk_id`` instead and FlowDAgger cannot mistake them for
+        base-policy noise (it keeps their human windows and drops their autonomous chunks);
+      * ``rollout_samples [N, P, H, A]``: FlowMILE's baseline pool, P chunks sampled from the round's
+        collection policy at each step's obs, in the policy's normalized action space.
+    """
+    stats = _write_h5(_TransitionList(transitions), path, meta_extra=meta, **write_kwargs)
+    # Same demo order as _write_h5: episodes in first-seen order, steps sorted within each.
+    episodes = OrderedDict()
+    for t in transitions:
+        episodes.setdefault(t.episode_id, []).append(t)
+    noise_key, chunk_key = ("noise", "chunk_id") if base_policy_noise else ("policy_noise", "policy_chunk_id")
+    n_noise = n_pool = 0
+    with h5py.File(path, "a") as f:
+        for i, trs in enumerate(episodes.values()):
+            infos = [t.info or {} for t in sorted(trs, key=lambda x: int(x.step_in_episode))]
+            g = f["data"][f"demo_{i}"]
+            if all("noise" in d and "chunk_id" in d for d in infos):
+                g.create_dataset(noise_key, data=np.stack([np.asarray(d["noise"], np.float32) for d in infos]),
+                                 compression="gzip")
+                g.create_dataset(chunk_key, data=np.asarray([int(d["chunk_id"]) for d in infos], np.int64))
+                n_noise += 1
+            if all(ROLLOUT_SAMPLES_KEY in d for d in infos):
+                pools = np.stack([np.asarray(d[ROLLOUT_SAMPLES_KEY], np.float32) for d in infos])
+                g.create_dataset(ROLLOUT_SAMPLES_KEY, data=pools, compression="gzip")
+                n_pool += 1
+    return {**stats, "demos_with_noise": n_noise, "demos_with_rollout_samples": n_pool}
 
 
 @hydra_main(version_base=None, config_path="../robometer_policy_learning/configs", config_name="config")
@@ -354,6 +415,16 @@ def main(cfg: DictConfig):
     OmegaConf.set_struct(cfg, True)
     OmegaConf.resolve(cfg)
     logger.info(f"Adopted env/training/model/policy from {os.path.join(load_dir, '.hydra', 'config.yaml')}")
+
+    # Seed buffer batch sampling (python random), flow/diffusion/probit noise and net init (torch), as
+    # train_supervised.py does. The envs built below re-seed numpy's global RNG for scene placement; resets
+    # keep advancing it, so each round sees new initial states while a same-seed rerun repeats them.
+    seed = int(OmegaConf.select(cfg, "hitl.seed", default=0))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     wandb_logger.log_hparams(OmegaConf.to_container(cfg, resolve=True))
 
     alg_name = str(OmegaConf.select(cfg, "alg.offline_alg_name", default="mile")).lower()
@@ -363,46 +434,52 @@ def main(cfg: DictConfig):
     # ---- Precollected HITL dataset: when set, train on a saved HITL HDF5 (collect_hitl_rollout.py)
     # instead of collecting interventions online. There is no online loop to iterate, so require
     # num_iterations == 1; the online collection (env/expert/criterion/worker) is skipped entirely. ----
-    precollected_hitl_dataset = OmegaConf.select(cfg, "hitl.precollected_hitl_dataset", default=None)
+    # A single path or a list (e.g. the per-round files written by hitl.save_round_datasets); kept as a
+    # list throughout, so an empty list means online collection.
+    _precollected_raw = OmegaConf.select(cfg, "hitl.precollected_hitl_dataset", default=None)
+    if isinstance(_precollected_raw, str):
+        _precollected_raw = [_precollected_raw]
+    precollected_hitl_dataset = [str(p) for p in (_precollected_raw or [])]
     num_iterations = int(OmegaConf.select(cfg, "hitl.num_iterations", default=10))
     if precollected_hitl_dataset:
-        if not os.path.exists(precollected_hitl_dataset):
-            raise FileNotFoundError(f"hitl.precollected_hitl_dataset not found: {precollected_hitl_dataset}")
         assert num_iterations == 1, (
             "hitl.precollected_hitl_dataset is set, so there is no online collection to iterate over; "
             f"set hitl.num_iterations=1 (got {num_iterations})."
         )
-        # Verify the dataset was collected with the SAME data-collection policy as this run's
-        # load_dir, so the policy we train/snapshot is the one that produced the interventions.
-        _meta = _read_precollected_meta(precollected_hitl_dataset)
-        _ds_load_dir = _meta.get("load_dir")
-        if _ds_load_dir is None:
-            raise ValueError(
-                f"Precollected dataset {precollected_hitl_dataset} has no 'load_dir' in its /meta; "
-                "cannot verify it was collected with the same policy as load_dir."
-            )
-        elif _run_identity(_ds_load_dir) != _run_identity(load_dir):
-            raise ValueError(
-                "Precollected HITL dataset was collected with a different policy than the configured "
-                f"load_dir:\n  dataset load_dir = {_ds_load_dir}\n  config  load_dir = {load_dir}\n"
-                "These must match so the trained/rollout policy is the one that produced the "
-                "interventions. Set load_dir to the dataset's collection run (or recollect the data)."
-            )
-        else:
-            # Same run: also require the same checkpoint step so the trained/rollout policy weights
-            # match the ones that produced the interventions (both null/latest is fine).
-            _ds_ckpt = _meta.get("checkpoint")
-            _cfg_ckpt = OmegaConf.select(cfg, "checkpoint", default=None)
-            if str(_ds_ckpt) != str(_cfg_ckpt):
+        for _path in precollected_hitl_dataset:
+            if not os.path.exists(_path):
+                raise FileNotFoundError(f"hitl.precollected_hitl_dataset not found: {_path}")
+            # Verify the dataset was collected with the SAME data-collection policy as this run's
+            # load_dir, so the policy we train/snapshot is the one that produced the interventions.
+            _meta = _read_precollected_meta(_path)
+            _ds_load_dir = _meta.get("load_dir")
+            if _ds_load_dir is None:
                 raise ValueError(
-                    "Precollected HITL dataset was collected with a different checkpoint than the "
-                    f"configured one:\n  dataset checkpoint = {_ds_ckpt}\n  config  checkpoint = {_cfg_ckpt}\n"
-                    "These must match (or both be null/latest) so the trained/rollout policy weights "
-                    "are the ones that produced the interventions. Set checkpoint to the dataset's "
-                    "collection step (or recollect the data)."
+                    f"Precollected dataset {_path} has no 'load_dir' in its /meta; "
+                    "cannot verify it was collected with the same policy as load_dir."
                 )
-            logger.info(f"Precollected dataset matches config load_dir={load_dir}, checkpoint={_cfg_ckpt}.")
-        logger.info(f"Precollected HITL dataset: {precollected_hitl_dataset} (online collection skipped).")
+            elif _run_identity(_ds_load_dir) != _run_identity(load_dir):
+                raise ValueError(
+                    "Precollected HITL dataset was collected with a different policy than the configured "
+                    f"load_dir:\n  dataset load_dir = {_ds_load_dir}\n  config  load_dir = {load_dir}\n"
+                    "These must match so the trained/rollout policy is the one that produced the "
+                    "interventions. Set load_dir to the dataset's collection run (or recollect the data)."
+                )
+            else:
+                # Same run: also require the same checkpoint step so the trained/rollout policy weights
+                # match the ones that produced the interventions (both null/latest is fine).
+                _ds_ckpt = _meta.get("checkpoint")
+                _cfg_ckpt = OmegaConf.select(cfg, "checkpoint", default=None)
+                if str(_ds_ckpt) != str(_cfg_ckpt):
+                    raise ValueError(
+                        "Precollected HITL dataset was collected with a different checkpoint than the "
+                        f"configured one:\n  dataset checkpoint = {_ds_ckpt}\n  config  checkpoint = {_cfg_ckpt}\n"
+                        "These must match (or both be null/latest) so the trained/rollout policy weights "
+                        "are the ones that produced the interventions. Set checkpoint to the dataset's "
+                        "collection step (or recollect the data)."
+                    )
+                logger.info(f"Precollected dataset matches config load_dir={load_dir}, checkpoint={_cfg_ckpt}.")
+        logger.info(f"Precollected HITL dataset(s): {precollected_hitl_dataset} (online collection skipped).")
 
     # ---- Pretrained actor (a deployable BaseActor pickled by Algorithm.save) ----
     ckpt_dir = _resolve_checkpoint_dir(load_dir, OmegaConf.select(cfg, "checkpoint", default=None))
@@ -440,7 +517,7 @@ def main(cfg: DictConfig):
         n_envs=1,
         device=device,
         seed=OmegaConf.select(cfg, "hitl.seed", default=0),
-        max_episode_steps=cfg.env.max_episode_steps+200,
+        max_episode_steps=_max_episode_steps(cfg, "hitl.max_episode_steps"),
         use_full_state=cfg.env.use_full_state,
         terminate_on_success=True,
         chunk_size=None,
@@ -483,9 +560,24 @@ def main(cfg: DictConfig):
     # chunked sampler yields label-homogeneous chunks (no trailing-policy dilution) while keeping both
     # classes for the probit. Applies to the precollected load and the online collection worker.
     segment_by_intervention = bool(OmegaConf.select(cfg, "hitl.segment_by_intervention", default=False))
+    # Chunk-span filter on the online buffer: policy-start chunks must be all-policy, human-start chunks
+    # may run into the following policy steps (keeps takeovers shorter than chunk_size).
+    pure_policy_chunks = bool(OmegaConf.select(cfg, "hitl.pure_policy_chunks", default=False))
+    if pure_policy_chunks and segment_by_intervention:
+        raise ValueError(
+            "hitl.pure_policy_chunks=true cannot be combined with hitl.segment_by_intervention=true: "
+            "segmenting already makes chunks label-homogeneous and drops the takeovers shorter than "
+            "chunk_size that pure_policy_chunks exists to keep. Set one of them to false."
+        )
     # When true, online collection keeps only successful rollouts that contain >= 1 human
     # intervention (discarding intervention-free successes); false keeps all successful rollouts.
     keep_only_hitl_rollouts = bool(OmegaConf.select(cfg, "hitl.keep_only_hitl_rollouts", default=False))
+    # Write each round's collected rollouts (+ flow noise, + FlowMILE baseline pools, + the collection
+    # actor) under <output_dir>/round_data/, so other settings / baselines can be trained on the same data.
+    save_round_datasets = bool(OmegaConf.select(cfg, "hitl.save_round_datasets", default=False))
+    if save_round_datasets and precollected_hitl_dataset:
+        logger.warning("hitl.save_round_datasets is ignored in precollected-dataset mode (nothing is collected).")
+        save_round_datasets = False
     if store_only_human and alg_name in MILE_STYLE_ALGS:
         raise ValueError(
             f"hitl.store_only_human=true is incompatible with alg.offline_alg_name='{alg_name}'. "
@@ -589,9 +681,19 @@ def main(cfg: DictConfig):
                 f"Toggle mode: human controls takeover timing; expert {type(expert_policy).__name__} "
                 f"from {expert_path} supplies actions while in control."
             )
+            expert_policy = scale_expert(
+                expert_policy,
+                env,
+                pos_scale=OmegaConf.select(cfg, "hitl.expert_pos_scale", default=None),
+                rot_scale=OmegaConf.select(cfg, "hitl.expert_rot_scale", default=None),
+            )
         elif human_mode != "real":
             raise ValueError(f"hitl.human_mode must be 'real', 'simulated', or 'toggle', got {human_mode!r}.")
 
+    if pure_policy_chunks and chunk_size is None:
+        logger.warning("hitl.pure_policy_chunks has no effect without training.chunk_size (no chunked sampling).")
+    if pure_policy_chunks and store_only_human:
+        logger.warning("hitl.pure_policy_chunks has no effect with store_only_human=true (no policy steps stored).")
     if chunk_size is None:
         sampler = RandomSampler()
     else:
@@ -637,6 +739,7 @@ def main(cfg: DictConfig):
         max_action=action_max,
         recent_ratio=None if recent_round_ratio is None else float(recent_round_ratio),
         human_ratio=None if human_ratio is None else float(human_ratio),
+        pure_policy_chunks=pure_policy_chunks,
         epoch_sampling=epoch_sampling,
     )
 
@@ -735,11 +838,28 @@ def main(cfg: DictConfig):
         # steps (HG-DAgger; contiguous human runs are re-segmented so chunked sampling stays valid),
         # false keeps every step incl. autonomous-policy ones (e.g. plain BC on all HITL data).
         keep_only_human = store_only_human
-        stats = load_precollected_hitl(
-            precollected_hitl_dataset, online_buffer, lowdim_stats, remove_obs_keys,
-            keep_only_human=keep_only_human,
-            segment_by_intervention=segment_by_intervention,
+        # One round per file (in the order given), so hitl.recent_round_ratio treats the LAST file as the
+        # newest round, as in online collection. Files with stored FlowMILE baseline pools restore them
+        # onto info[ROLLOUT_SAMPLES_KEY]; precompute_rollout_samples then skips those transitions instead
+        # of resampling them from the initial policy.
+        stats = {"transitions": 0, "episodes": 0, "human": 0}
+        for i_file, _path in enumerate(precollected_hitl_dataset):
+            online_buffer.start_round(i_file)
+            file_stats = load_precollected_hitl(
+                _path, online_buffer, lowdim_stats, remove_obs_keys,
+                keep_only_human=keep_only_human,
+                segment_by_intervention=segment_by_intervention,
+                episode_prefix=f"f{i_file}_",  # every file numbers its demos from demo_0
+                extra_info_keys=(ROLLOUT_SAMPLES_KEY,),
+            )
+            stats = {k: stats[k] + file_stats[k] for k in stats}
+            logger.info(f"  {_path}: {file_stats['transitions']} transitions, {file_stats['human']} human")
+        n_pooled = sum(
+            1 for t in online_buffer.get_all_transitions()
+            if t is not None and ROLLOUT_SAMPLES_KEY in (t.info or {})
         )
+        if n_pooled:
+            logger.info(f"Restored stored rollout-sample pools for {n_pooled}/{stats['transitions']} transitions.")
         if keep_only_human:
             logger.info(
                 f"store_only_human=true ({alg_name}): filtered precollected dataset to human-only "
@@ -769,6 +889,7 @@ def main(cfg: DictConfig):
             analyze_intervention_segments(
                 online_buffer, chunk_size=chunk_size, context="precollected dataset"
             )
+            _log_chunk_span_counts(online_buffer, chunk_size, pure_policy_chunks, "precollected dataset")
 
     # ---- Training buffer (online, optionally mixed with offline) + algorithm ----
     if use_offline:
@@ -804,14 +925,16 @@ def main(cfg: DictConfig):
 
     reweighting = OmegaConf.select(cfg, "hitl.reweighting", default=None)
     # Reweighting (SIRIUS / IWR) per-sample weights are only consumed by a cloning algo with weighting
-    # enabled: BC with use_weighted_bc=true, or DP with use_weighted_dp=true.
+    # enabled: BC with use_weighted_bc=true, DP with use_weighted_dp=true, or flow with use_weighted_fm=true.
     _weighted_bc = alg_name == "bc" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_bc", default=False)
     _weighted_dp = alg_name == "dp" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_dp", default=False)
-    if reweighting in ("sirius", "iwr") and not (_weighted_bc or _weighted_dp):
+    _weighted_fm = alg_name == "flow" and OmegaConf.select(cfg, "offline_algorithm.use_weighted_fm", default=False)
+    if reweighting in ("sirius", "iwr") and not (_weighted_bc or _weighted_dp or _weighted_fm):
         logger.warning(
             f"hitl.reweighting={reweighting} computes per-sample weights, but they are only consumed by a "
-            "weighted cloning algo: set (alg.offline_alg_name=bc, offline_algorithm.use_weighted_bc=true) "
-            "or (alg.offline_alg_name=dp, offline_algorithm.use_weighted_dp=true)."
+            "weighted cloning algo: set (alg.offline_alg_name=bc, offline_algorithm.use_weighted_bc=true), "
+            "(alg.offline_alg_name=dp, offline_algorithm.use_weighted_dp=true), or "
+            "(alg.offline_alg_name=flow, offline_algorithm.use_weighted_fm=true)."
         )
 
     # ---- Rollout/teleop worker ----
@@ -825,7 +948,22 @@ def main(cfg: DictConfig):
             enable_render = False
         else:
             enable_render = cfg.teleop.enable_render
-        worker = HitlRolloutWorker(
+        # Saving round datasets from a flow policy: also record the initial noise behind every policy chunk.
+        worker_cls = HitlRolloutWorker
+        if save_round_datasets:
+            if isinstance(algo.actor, FlowMatchingActor):
+                worker_cls = NoiseRecordingHitlWorker
+            else:
+                logger.warning(
+                    f"hitl.save_round_datasets: {type(algo.actor).__name__} is not a FlowMatchingActor, so no "
+                    "flow noise is recorded (the saved datasets are not usable as FlowDAgger policy samples)."
+                )
+            if not hasattr(algo, "precompute_rollout_samples"):
+                logger.warning(
+                    f"hitl.save_round_datasets: alg '{alg_name}' has no rollout-sample pools, so the saved "
+                    f"datasets carry no '{ROLLOUT_SAMPLES_KEY}' (collect with flow_mile to get them)."
+                )
+        worker = worker_cls(
             env=env,
             actor=algo.actor,
             online_buffer=online_buffer,
@@ -847,6 +985,7 @@ def main(cfg: DictConfig):
             pos_sensitivity=float(OmegaConf.select(cfg, "teleop.pos_sensitivity", default=1.0)),
             rot_sensitivity=float(OmegaConf.select(cfg, "teleop.rot_sensitivity", default=1.0)),
             step_fps=OmegaConf.select(cfg, "teleop.step_fps", default=None),
+            expert_step_fps=OmegaConf.select(cfg, "teleop.expert_step_fps", default=None),
             cmd_eps=float(OmegaConf.select(cfg, "teleop.cmd_deadzone", default=1e-6)),
             # Only open the teleop device (e.g. the single SpaceMouse) when a real human will actually
             # teleoperate online. Warmup/expert/simulated collection is autonomous, so a worker built
@@ -891,7 +1030,7 @@ def main(cfg: DictConfig):
         n_envs=eval_num_envs,
         device=device,
         seed=OmegaConf.select(cfg, "hitl.seed", default=0)+14,
-        max_episode_steps=cfg.env.max_episode_steps + 200,
+        max_episode_steps=_max_episode_steps(cfg, "eval.max_episode_steps"),
         use_full_state=cfg.env.use_full_state,
         terminate_on_success=True,
         chunk_size=chunk_size,
@@ -909,7 +1048,7 @@ def main(cfg: DictConfig):
         record_video=cfg.eval.eval_record_video,
         logger=wandb_logger,
         lowdim_obs_stats=lowdim_stats,
-        max_episode_steps=int(cfg.env.max_episode_steps) + 200,
+        max_episode_steps=_max_episode_steps(cfg, "eval.max_episode_steps"),
         drop_obs_keys=[EXPERT_STATE_KEY] if expert_obs is not None else (),
     )
 
@@ -1079,6 +1218,7 @@ def main(cfg: DictConfig):
             analyze_intervention_segments(
                 online_buffer, chunk_size=chunk_size, context=f"online buffer (iter {it + 1})"
             )
+            _log_chunk_span_counts(online_buffer, chunk_size, pure_policy_chunks, f"online buffer (iter {it + 1})")
 
             # --- 1b) Optional class reweighting (recomputed each round as the dataset grows) ---
             if reweighting == "sirius":
@@ -1090,7 +1230,8 @@ def main(cfg: DictConfig):
                 log_d.update({f"weight_{k}": v for k, v in stats.get("weights", {}).items()})
                 wandb_logger.log(log_d, step=algo.step_counter, prefix="sirius")
             elif reweighting == "iwr":
-                stats = compute_iwr_weights(online_buffer)  # corrections (D_I) vs autonomy (D_R), online only
+                # corrections (D_I) vs all non-intervention samples incl. offline demos (D_R)
+                stats = compute_iwr_weights(online_buffer, offline_buffer if use_offline else None)
                 log_d = {f"count_{k}": v for k, v in stats["counts"].items()}
                 log_d.update({f"weight_{k}": v for k, v in stats.get("weights", {}).items()})
                 wandb_logger.log(log_d, step=algo.step_counter, prefix="iwr")
@@ -1118,12 +1259,80 @@ def main(cfg: DictConfig):
                 # intervention state is never scored against a later policy already trained to imitate
                 # its human action. Online buffer only (offline anchors fall back to fresh samples for
                 # their discarded probit rows). No-op with clear_buffer_each_iter=true (buffer is fresh).
-                if getattr(algo, "use_stored_rollout_samples", False) and hasattr(algo, "precompute_rollout_samples"):
+                # save_round_datasets also draws them (for every label) so they can be saved with the round,
+                # even when this run's training does not use them.
+                wants_pools = getattr(algo, "use_stored_rollout_samples", False) or save_round_datasets
+                if wants_pools and hasattr(algo, "precompute_rollout_samples"):
                     n_written = algo.precompute_rollout_samples(online_buffer, pool_policy=collection_policy)
                     logger.info(
                         f"FlowMILE: stored rollout samples for {n_written} new transitions "
                         f"(from iteration {it + 1}'s collection policy)."
                     )
+            # FlowMILE: flag label-0 steps inside the pre-takeover window on info["pre_intervention"].
+            # With offline_algorithm.pre_intervention_window > 0 they are dropped from the probit BCE;
+            # with 0 the flag (SIRIUS's 15-step window) only feeds the w_pre / rank_acc_pre diagnostics.
+            if hasattr(algo, "pre_intervention_window"):
+                pre_w = int(algo.pre_intervention_window) or 15
+                labeled, mode_counts = label_action_modes(online_buffer, pre_w)
+                for t, mode in labeled:
+                    if t.info is None:
+                        t.info = {}
+                    t.info["pre_intervention"] = mode == "pre_intervention"
+                logger.info(f"FlowMILE: pre-intervention window W={pre_w} -> action-mode counts {dict(mode_counts)}")
+            # Save this round's data BEFORE any retrain_from_init reset: algo.actor is still the policy
+            # that collected it (the saved actor is what reproduces its recorded noise / pools).
+            if save_round_datasets and not any(
+                t is not None and str(t.episode_id).startswith(f"it{it}_") for t in online_buffer.get_all_transitions()
+            ):
+                logger.warning(f"hitl.save_round_datasets: iteration {it + 1} stored no transitions; nothing saved.")
+            elif save_round_datasets:
+                round_dir = os.path.join(output_dir, "round_data")
+                os.makedirs(round_dir, exist_ok=True)
+                # Every episode id the worker stores this iteration starts with f"it{it}_" (see rollout_episode
+                # calls above; the segment suffixes keep that prefix).
+                round_trs = [
+                    t for t in online_buffer.get_all_transitions()
+                    if t is not None and str(t.episode_id).startswith(f"it{it}_")
+                ]
+                actor_file = f"iter_{it}_collection_actor.pt"
+                torch.save(algo.actor, os.path.join(round_dir, actor_file))
+                pool_info = None
+                if hasattr(algo, "precompute_rollout_samples"):
+                    pool_info = {
+                        "pool_size": int(algo.stored_rollout_pool_size),
+                        "num_inference_steps": algo.mc_num_inference_steps,  # None => actor default
+                        "policy": "this round's collection policy",
+                        "action_space": "policy-normalized [-1, 1]",
+                    }
+                round_path = os.path.join(round_dir, f"iter_{it}_rollouts.hdf5")
+                round_stats = _save_round_dataset(
+                    round_path, round_trs,
+                    # Only iteration 0 is collected by the unmodified load_dir weights.
+                    base_policy_noise=(it == 0),
+                    lowdim_stats=lowdim_stats, action_min=action_min, action_max=action_max,
+                    env_args=_read_source_env_args(cfg.env.h5_dataset_path),
+                    meta={
+                        "created": datetime.now().isoformat(timespec="seconds"),
+                        "collector": "train_hitl.py", "iteration": it, "alg_name": alg_name,
+                        "load_dir": load_dir, "checkpoint": OmegaConf.select(cfg, "checkpoint", default=None),
+                        "collection_actor": actor_file, "noise_reproduces_base_policy": it == 0,
+                        "rollout_samples": pool_info,
+                        "human_mode": human_mode, "store_only_human": store_only_human,
+                        "expert_pos_scale": getattr(expert_policy, "pos_scale", None),
+                        "expert_rot_scale": getattr(expert_policy, "rot_scale", None),
+                        "keep_only_hitl_rollouts": keep_only_hitl_rollouts,
+                        "segment_by_intervention": segment_by_intervention,
+                        "n_action_steps": n_exec, "chunk_size": chunk_size, "obs_are_raw": True,
+                        "remove_obs_keys": list(remove_obs_keys),
+                        "intervention_labels": {"policy": LABEL_ROBOT, "human": 1},
+                    },
+                )
+                logger.info(
+                    f"Saved round {it + 1} dataset to {round_path}: {round_stats['num_demos']} demos, "
+                    f"{round_stats['total_transitions']} transitions "
+                    f"({round_stats['intervention_transitions']} human); noise on {round_stats['demos_with_noise']} "
+                    f"demos, rollout-sample pools on {round_stats['demos_with_rollout_samples']} demos."
+                )
             # retrain_from_init: reset only NOW, after collection (done with the previous iteration's
             # policy) and after the rollout-policy snapshot + stored pools above, which must reflect
             # that collection policy rather than the initial weights.

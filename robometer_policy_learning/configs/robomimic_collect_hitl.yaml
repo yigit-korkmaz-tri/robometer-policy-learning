@@ -24,16 +24,24 @@ hitl:
   store_only_human: false         # false = store all steps; true = store only human corrections
 
   # ----- output -----
-  collect_num_rollouts: 50        # number of KEPT rollouts to collect
+  collect_num_rollouts: 5        # number of KEPT rollouts to collect
   # true => keep only successful rollouts with >= 1 human intervention; false => keep all successful
   # rollouts (intervention-free ones included). Counts toward collect_num_rollouts only when kept.
   keep_only_hitl_rollouts: true
   collect_output_path: null       # output .hdf5 path; null => <hydra_output_dir>/hitl_rollouts.hdf5
+  # Save mp4s of the first K KEPT rollouts to <hydra_output_dir>/videos (0 = none, -1 = all). Recorded
+  # per env step at the control rate, so playback is real-time regardless of teleop.step_fps.
+  num_videos: 0
 
   # ----- intervention source -----
-  human_mode: real           # real (teleop) | simulated (expert policy + criterion)
-  expert_load_dir: checkpoints/square_low_dim/2026-06-11_16-17-39           # [simulated] pretraining run dir (or checkpoint dir) for the expert policy
-  expert_checkpoint: 50000         # [simulated] which checkpoint <step> for the expert (null = latest)
+  # real (teleop) | simulated (expert policy + criterion) | toggle (human picks WHEN, expert supplies actions)
+  human_mode: real
+  expert_load_dir: checkpoints/square_low_dim/2026-06-11_16-17-39           # [simulated/toggle] pretraining run dir (or checkpoint dir) for the expert policy
+  expert_checkpoint: 50000         # [simulated/toggle] which checkpoint <step> for the expert (null = latest)
+  # [toggle] multiply the expert's delta translation / rotation (gripper untouched) before executing and
+  # storing, e.g. < 1 to match the policy's action magnitude. 1.0 = off. Delta OSC_POSE control only.
+  expert_pos_scale: 1.0
+  expert_rot_scale: 1.0
   # [simulated] criterion: mile | mile_window (Gaussian log-prob) | diffusion_mile |
   # diffusion_mile_paired | diffusion_mile_window (DiffusionActor denoising-score).
   intervention_criteria: diffusion_mile_paired
@@ -47,7 +55,8 @@ hitl:
   criteria_score_mc_samples: 1    # [diffusion_mile*] diffusion-noising samples used to estimate ell(a,s)
   criteria_probit_scale: 1.0      # [diffusion_mile*] probit scale beta on the score gap
 
-# Teleop (keyboard or 3D SpaceMouse) + rendering (only used when hitl.human_mode=real)
+# Teleop (keyboard or 3D SpaceMouse) + rendering (used when hitl.human_mode=real; toggle uses only
+# takeover_key, the rendering and the fps caps)
 teleop:
   device: "spacemouse"            # keyboard | spacemouse
   takeover_key: "tab"
@@ -63,6 +72,8 @@ teleop:
   # to take over and steer. null = full speed. ~5-10 is comfortable. Pacing only; sim dynamics and
   # stored actions are unaffected (unlike lowering pos/rot_sensitivity, which shrinks the actions).
   step_fps: null
+  # [toggle] wall-clock cap for the expert-driven steps (null = use step_fps); lower it to see when to release.
+  expert_step_fps: null
   # Teleop deadzone: commands with a smaller pose-delta norm are ignored (sim stays paused), so a
   # resting hand's sensor drift doesn't add near-zero steps. Action units; e.g. 0.05.
   cmd_deadzone: 1.0e-6

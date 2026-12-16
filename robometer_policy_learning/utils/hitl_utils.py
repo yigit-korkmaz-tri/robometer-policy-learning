@@ -5,9 +5,10 @@ dataset-level reweighting schemes (SIRIUS and IWR) for weighted behavioral cloni
 """
 
 import os
+import re
 import time
 from collections import defaultdict
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -191,6 +192,48 @@ def _find_robosuite_env(env):
         else:
             break
     raise RuntimeError("Could not locate the underlying robosuite env (no `.robots` found).")
+
+
+class ScaledExpert(torch.nn.Module):
+    """Frozen expert whose delta-pose actions are rescaled; the gripper command is left untouched.
+
+    Wrapping the policy (rather than scaling in the rollout loop) keeps the executed actions, the stored
+    actions and the expert's eval consistent. The translation and rotation blocks are each multiplied by
+    one scalar, so the direction within each block is preserved.
+    """
+
+    def __init__(self, expert, pos_scale: float = 1.0, rot_scale: float = 1.0):
+        super().__init__()
+        self.expert = expert
+        self.pos_scale, self.rot_scale = float(pos_scale), float(rot_scale)
+
+    def act(self, obs, *args, **kwargs):
+        action, extra = self.expert.act(obs, *args, **kwargs)
+        action = action.clone()
+        action[..., :3] *= self.pos_scale
+        action[..., 3:6] *= self.rot_scale
+        # Scales > 1 can leave the action space; the buffers expect actions inside its [-1, 1] bounds.
+        action[..., :6] = action[..., :6].clamp(-1.0, 1.0)
+        return action, extra
+
+
+def scale_expert(expert, env, pos_scale: Optional[float] = None, rot_scale: Optional[float] = None):
+    """Wrap ``expert`` in :class:`ScaledExpert`, or return it unchanged when both scales are 1 / None.
+
+    Only delta OSC_POSE control is supported: scaling an absolute pose target would move the goal
+    toward the world origin instead of shortening the step.
+    """
+    pos_scale = 1.0 if pos_scale is None else float(pos_scale)
+    rot_scale = 1.0 if rot_scale is None else float(rot_scale)
+    if pos_scale <= 0 or rot_scale <= 0:
+        raise ValueError(f"Expert action scales must be > 0, got pos={pos_scale}, rot={rot_scale}.")
+    if pos_scale == 1.0 and rot_scale == 1.0:
+        return expert
+    controller = _find_robosuite_env(env).robots[0].controller
+    if getattr(controller, "name", "") != "OSC_POSE" or not bool(getattr(controller, "use_delta", True)):
+        raise ValueError(f"Expert action scaling needs delta OSC_POSE control, got {describe_control_mode(env)}.")
+    logger.info(f"Expert actions rescaled: position x{pos_scale}, rotation x{rot_scale} (gripper unchanged).")
+    return ScaledExpert(expert, pos_scale, rot_scale)
 
 
 def describe_control_mode(env) -> str:
@@ -405,7 +448,8 @@ class HitlRolloutWorker:
     and the SpaceMouse, including while the policy is driving; ESC raises KeyboardInterrupt.
     ``step_fps`` caps the wall-clock rate of every env step (policy, expert or human) while a human is
     watching (on-screen real/toggle collection) so they have time to react and steer; the sim itself
-    is unaffected. ``cmd_eps`` is the teleop deadzone: commands with a smaller pose-delta norm are
+    is unaffected. In toggle mode ``expert_step_fps`` (if set) overrides it for expert-driven steps.
+    ``cmd_eps`` is the teleop deadzone: commands with a smaller pose-delta norm are
     ignored (the sim stays paused) so sensor drift does not add near-zero steps.
     """
 
@@ -443,6 +487,7 @@ class HitlRolloutWorker:
         video_dir: str = None,
         video_fps: int = 20,
         step_fps: Optional[float] = None,
+        expert_step_fps: Optional[float] = None,
     ):
         self.env = env
         self.actor = actor
@@ -471,6 +516,11 @@ class HitlRolloutWorker:
         # Wall-clock cap on env steps during on-screen human collection (None = unthrottled).
         # Only pacing changes: env.step advances a fixed sim timestep regardless of real time.
         self.step_fps = float(step_fps) if step_fps else None
+        # Toggle mode only: separate cap for steps the expert drives. A cheap low-dim expert always
+        # hits the step_fps cap, while an image policy's inference keeps it below the cap, so the
+        # expert looks much faster on screen; a lower rate makes it easier to see when to release.
+        # None = fall back to step_fps.
+        self.expert_step_fps = float(expert_step_fps) if expert_step_fps else None
 
         # Debug video recording: when on, each episode's executed-step frames (with the
         # POLICY/HUMAN overlay) are buffered and written to an mp4 under ``video_dir``.
@@ -584,9 +634,11 @@ class HitlRolloutWorker:
                 # Toggle mode: only the takeover toggle is needed (the expert, not a teleop device,
                 # supplies the actions), so do NOT open a keyboard/spacemouse movement device.
                 self.toggle = TakeoverToggle(takeover_key)
+                self._skip_key = _SkipEpisodeKey(_SKIP_EPISODE_KEY)
                 logger.info(
                     f"HITL expert-toggle mode: human toggles takeover with '{takeover_key}'; expert "
-                    f"{type(self.expert_policy).__name__} supplies actions while in control."
+                    f"{type(self.expert_policy).__name__} supplies actions while in control "
+                    f"(skip episode: '{_SKIP_EPISODE_KEY}')."
                 )
             else:
                 from robosuite.utils.input_utils import input2action
@@ -700,14 +752,18 @@ class HitlRolloutWorker:
         to force a replan (e.g. after an intervention).
         """
         if st["chunk"] is None or st["pos"] >= len(st["chunk"]) or st["pos"] >= self.n_action_steps:
-            with torch.inference_mode():
-                pred, _ = self.actor.act(obs_t, deterministic=True)
-            pred = pred.detach().cpu().numpy()
+            pred = self._act_chunk(obs_t).detach().cpu().numpy()
             st["chunk"] = pred.reshape(-1, self.action_dim) if pred.ndim == 3 else np.atleast_2d(pred)
             st["pos"] = 0
         a = st["chunk"][st["pos"]]
         st["pos"] += 1
         return a
+
+    def _act_chunk(self, obs_t) -> torch.Tensor:
+        """One fresh (env-space) rollout-policy prediction; the replan hook subclasses wrap."""
+        with torch.inference_mode():
+            pred, _ = self.actor.act(obs_t, deterministic=True)
+        return pred
 
     def _step_extras(self, label) -> Dict:
         """Extra per-step fields stored in each transition's info; subclasses add e.g. the chunk's noise."""
@@ -910,6 +966,7 @@ class HitlRolloutWorker:
         use_teleop = allow_human and not self.simulated and not self.expert_teleop
         # Throttle only when a human is watching and may need to react (not self-collect/simulated).
         throttle = self.step_fps is not None and self.enable_render and (use_teleop or use_expert_toggle)
+        expert_throttle = self.expert_step_fps is not None and self.enable_render and use_expert_toggle
 
         obs = _extract0(env.reset()[0])
         if use_teleop:
@@ -919,6 +976,7 @@ class HitlRolloutWorker:
             self._sync_gripper_latch(obs)
         elif use_expert_toggle:
             toggle.reset(active=False)
+            self._skip_key.pressed = False  # a press that ended the previous episode must not skip this one
         if use_criteria and hasattr(self.intervention_criteria, "reset"):
             self.intervention_criteria.reset()  # clear any leftover intervention hold
         self._record_frames = [] if self.record_video else None  # debug video buffer for this episode
@@ -1111,8 +1169,13 @@ class HitlRolloutWorker:
             # Pad every step to 1/step_fps (evens out cached-chunk vs. inference steps, and slows human
             # teleop without shrinking its actions). t_step is taken before the teleop wait, so time
             # spent waiting for a command counts and the first move after takeover is not delayed.
-            if throttle:
-                remaining = 1.0 / self.step_fps - (time.perf_counter() - t_step)
+            fps = None
+            if expert_throttle and mode == "HUMAN":
+                fps = self.expert_step_fps
+            elif throttle:
+                fps = self.step_fps
+            if fps is not None:
+                remaining = 1.0 / fps - (time.perf_counter() - t_step)
                 if remaining > 0:
                     time.sleep(remaining)
 
@@ -1143,6 +1206,45 @@ class HitlRolloutWorker:
             self.actor.train()
 
         return steps, human_steps, stored, success
+
+
+class NoiseRecordingHitlWorker(HitlRolloutWorker):
+    """``HitlRolloutWorker`` for a FlowMatchingActor that tags every policy step with its chunk id and the
+    initial noise ``x0 [H, A]`` the flow integrated to produce that chunk.
+
+    Same ``info`` fields as FlowDAgger's worker (``chunk_id`` / ``noise``; human steps get ``chunk_id=-1``
+    and zero noise), so the saved round datasets can feed train_flowdagger_robomimic.py. The noise only
+    reproduces the actions through the exact weights that collected them (the round's collection policy).
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._chunk_id = -1
+        self._chunk_noise = None
+
+    def _act_chunk(self, obs_t) -> torch.Tensor:
+        actor = self.actor
+        actor._record_noise = True  # read by FlowMatchingActor.sample_actions for this one call
+        try:
+            pred = super()._act_chunk(obs_t)
+            noise = actor.__dict__.get("_recorded_noise")
+        finally:
+            # Never leave the flag / tensor on the actor: it is deep-copied and pickled into checkpoints.
+            actor.__dict__.pop("_record_noise", None)
+            actor.__dict__.pop("_recorded_noise", None)
+        if noise is None:
+            raise RuntimeError(
+                f"{type(actor).__name__}.act() did not record its initial noise; NoiseRecordingHitlWorker "
+                "needs a FlowMatchingActor (whose sample_actions honours _record_noise)."
+            )
+        self._chunk_id += 1
+        self._chunk_noise = noise[0].float().cpu().numpy()
+        return pred
+
+    def _step_extras(self, label) -> Dict:
+        if label == ROLLOUT_LABEL and self._chunk_noise is not None:
+            return {"chunk_id": self._chunk_id, "noise": self._chunk_noise}
+        return {"chunk_id": -1, "noise": np.zeros((self.actor.horizon, self.actor.action_dim), np.float32)}
 
 
 def analyze_intervention_segments(
@@ -1237,6 +1339,24 @@ def analyze_intervention_segments(
     return stats
 
 
+_SEGMENT_ID_RE = re.compile(r"^(?P<base>.+)_seg(?P<seg>\d+)$")
+
+
+def _original_episode_key(transition) -> Tuple[Any, int, int]:
+    """``(original episode id, segment index, step)`` for ordering a transition within its rollout.
+
+    ``segment_by_intervention`` stores each contiguous same-label run of a rollout as its own episode
+    ``f"{episode_id}_seg{k}"`` (k counts up per rollout) with ``step_in_episode`` renumbered from 0.
+    Stripping the suffix and ordering by ``(k, step)`` recovers the original trajectory; unsegmented
+    episodes map to ``(episode_id, 0, step)``.
+    """
+    ep_id, step = transition.episode_id, transition.step_in_episode
+    m = _SEGMENT_ID_RE.match(ep_id) if isinstance(ep_id, str) else None
+    if m is None:
+        return ep_id, 0, step
+    return m.group("base"), int(m.group("seg")), step
+
+
 def label_action_modes(online_buffer, pre_intervention_window: int):
     """Classify every online transition into an action mode.
 
@@ -1244,16 +1364,20 @@ def label_action_modes(online_buffer, pre_intervention_window: int):
     ``counts`` maps each mode to its online sample count. A rollout step (label 0) is
     ``pre_intervention`` if it lies within ``pre_intervention_window`` steps immediately before
     the onset of a contiguous human-intervention segment in the same episode.
+
+    Segments written by ``segment_by_intervention`` are stitched back into their original rollout
+    first: otherwise every human segment starts its own episode, no rollout step ever precedes an
+    onset, and nothing is labelled pre_intervention.
     """
     episodes = defaultdict(list)
     for t in online_buffer.get_all_transitions():
         if t is not None:
-            episodes[t.episode_id].append(t)
+            episodes[_original_episode_key(t)[0]].append(t)
 
     labeled = []
     counts = {DEMO: 0, INTERVENTION: 0, PRE_INTERVENTION: 0, ROLLOUT: 0}
     for trs in episodes.values():
-        trs = sorted(trs, key=lambda x: x.step_in_episode)
+        trs = sorted(trs, key=lambda x: _original_episode_key(x)[1:])
         labels = [int(round(float((x.info or {}).get("intervention", ROLLOUT_LABEL)))) for x in trs]
 
         is_pre = [False] * len(trs)
@@ -1284,15 +1408,27 @@ def compute_sirius_weights(
     offline_buffer=None,
     pre_intervention_window: int = 15,
     target_intv: float = 0.5,
-    target_pre_intv: float = 0.002,
 ) -> Dict[str, Any]:
     """Assign SIRIUS class weights to samples IN PLACE and return diagnostics.
+
+    Reference: Liu et al., "Robot Learning on the Job: Human-in-the-Loop Autonomy and Learning During
+    Deployment" (Sirius). With ``P(c) = N_c / N`` the share of class ``c`` and ``P*(c)`` its target
+    share of the weighted loss, each sample gets ``w_c = P*(c) / P(c)``:
+
+        class             P*(c)                    w_c
+        demo              P(demo)                  1
+        intervention      target_intv (0.5)        target_intv / P(intv)
+        pre_intervention  0                        0   (ignored, not pushed away from)
+        rollout           1 - target_intv - P(demo) (1 - target_intv - P(demo)) / P(rollout)
+
+    e.g. 20% demo / 60% rollout / 10% pre / 10% intervention -> weights 1 / 0.5 / 0 / 5.
 
     Args:
         online_buffer: ReplayBuffer of collected rollouts (intervention labels 0/1, optionally 2).
         offline_buffer: optional H5ReplayBuffer of demos (all ``demo`` class, uniform weight 1.0).
-        pre_intervention_window: window length W of rollout steps before an intervention onset.
-        target_intv / target_pre_intv: target probability masses for those two classes.
+        pre_intervention_window: window length W of rollout steps before an intervention onset
+            (paper: 15 steps, ~2 s of human reaction time).
+        target_intv: target share of the weighted loss carried by interventions.
 
     Returns:
         dict with ``counts``, ``ratios``, and per-class ``weights`` (for logging).
@@ -1309,8 +1445,9 @@ def compute_sirius_weights(
 
     w_demo = 1.0
     w_intv = target_intv / ratios[INTERVENTION] if ratios[INTERVENTION] > 0 else 0.0
-    w_pre = target_pre_intv / ratios[PRE_INTERVENTION] if ratios[PRE_INTERVENTION] > 0 else 0.0
-    rollout_mass = 1.0 - target_intv - ratios[DEMO] - target_pre_intv
+    # The actions that led to a takeover are dropped from the loss entirely (zero weight).
+    w_pre = 0.0
+    rollout_mass = 1.0 - target_intv - ratios[DEMO]
     if rollout_mass < 0.0:
         logger.warning(
             f"SIRIUS: residual rollout mass is negative ({rollout_mass:.3f}); demos dominate "
@@ -1337,24 +1474,30 @@ def compute_sirius_weights(
     return {"counts": counts, "ratios": ratios, "weights": weights}
 
 
-def compute_iwr_weights(online_buffer) -> Dict[str, Any]:
-    """IWR (Intervention Weighted Regression) reweighting: balance corrections vs autonomy.
+def compute_iwr_weights(online_buffer, offline_buffer=None) -> Dict[str, Any]:
+    """IWR (Intervention Weighted Regression) reweighting: balance corrections vs everything else.
 
     Reference: Mandlekar et al., "Human-in-the-Loop Imitation Learning using Remote Teleoperation".
 
-    Each sample is labelled by who was in control:
+    Each sample falls in one of two groups:
       * ``intervention`` (D_I): human corrections (intervention label 1),
-      * ``robot``        (D_R): the policy acting autonomously (everything else).
-    IWR makes the two groups contribute equally during BC even when corrections are rare::
+      * ``robot``        (D_R): every non-intervention sample -- autonomous policy steps (label 0),
+        any label-2 demos in the online buffer, AND the offline demos (``offline_buffer``).
+    IWR makes the two groups contribute equally to the weighted loss even when corrections are rare::
 
+        L = 0.5 * E_{D_I}[l_BC] + 0.5 * E_{D_R}[l_BC]
         w_intervention = 0.5 / (num_i / (num_i + num_r))
         w_robot        = 0.5 / (num_r / (num_i + num_r))
 
-    Operates on online HITL data only (no offline demos). Weights are assigned in place per
-    online sample and surface as ``batch['weight']`` for weighted BC. Returns counts/weights.
+    i.e. ``w_I / w_R = |D_R| / |D_I|``; the absolute scale (mean weight 1 over the dataset) is irrelevant
+    since the weighted losses normalize by ``w.sum()``. Online weights are assigned in place per sample;
+    the offline buffer gets ``w_robot`` uniformly via ``set_weights``. Both surface as ``batch['weight']``.
+    Leaving the offline demos out of D_R (at weight 1) would hand them extra mass outside either group and
+    push the intervention share below 50%. Returns counts/weights.
     """
     labeled = []  # (transition, is_intervention)
-    num_i = num_r = 0
+    num_i = 0
+    num_r = len(offline_buffer) if offline_buffer is not None else 0  # offline demos are non-intervention
     for t in online_buffer.get_all_transitions():
         if t is None:
             continue
@@ -1374,6 +1517,8 @@ def compute_iwr_weights(online_buffer) -> Dict[str, Any]:
 
     for t, is_intv in labeled:
         t.weight = float(w_intervention if is_intv else w_robot)
+    if offline_buffer is not None:
+        offline_buffer.set_weights(w_robot)
 
     logger.info(
         f"IWR reweighting | num_i={num_i} num_r={num_r} "
@@ -1386,7 +1531,14 @@ def compute_iwr_weights(online_buffer) -> Dict[str, Any]:
 
 
 def load_precollected_hitl(
-    path, online_buffer, lowdim_stats, remove_obs_keys, keep_only_human=False, segment_by_intervention=False
+    path,
+    online_buffer,
+    lowdim_stats,
+    remove_obs_keys,
+    keep_only_human=False,
+    segment_by_intervention=False,
+    episode_prefix: str = "",
+    extra_info_keys=(),
 ):
     """Load a precollected HITL HDF5 (written by ``scripts/collect_hitl_rollout.py``) into a buffer.
 
@@ -1409,6 +1561,11 @@ def load_precollected_hitl(
     label-homogeneous chunks (a chunk never crosses a 0↔1 boundary) while still retaining both classes
     for the probit. ``keep_only_human`` takes precedence if both are set. Segments shorter than the
     policy's ``chunk_size`` cannot form a chunk and are effectively dropped (both classes).
+
+    ``episode_prefix`` is prepended to every ``episode_id``; give each file a distinct one when loading
+    several files into one buffer, else their ``demo_i`` names collide and episodes merge. Each name in
+    ``extra_info_keys`` that a demo carries as a per-step dataset (e.g. ``rollout_samples`` written by
+    train_hitl.py's ``hitl.save_round_datasets``) is copied onto that step's ``info[name]``.
 
     Returns a dict with ``transitions`` / ``episodes`` / ``human`` counts.
     """
@@ -1433,6 +1590,7 @@ def load_precollected_hitl(
             rewards = np.asarray(g["rewards"], dtype=np.float32) if "rewards" in g else np.zeros(n, np.float32)
             dones = np.asarray(g["dones"], dtype=np.float32) if "dones" in g else np.zeros(n, np.float32)
             interv = np.asarray(g["intervention"]).astype(int) if "intervention" in g else np.zeros(n, dtype=int)
+            extras = {k: np.asarray(g[k]) for k in extra_info_keys if k in g}
 
             obs_grp = g["obs"]
             obs_keys = [k for k in obs_grp.keys() if k not in remove]
@@ -1450,6 +1608,14 @@ def load_precollected_hitl(
 
             obs_list = [_obs(t) for t in range(n)]
             n_interv_ep = int((interv == 1).sum())
+
+            def _info(t, label, n=n, n_interv_ep=n_interv_ep, extras=extras):
+                return {
+                    "intervention": label,
+                    "episode_len": n,
+                    "episode_num_interventions": n_interv_ep,
+                    **{k: v[t] for k, v in extras.items()},
+                }
 
             if keep_only_human:
                 # HG-DAgger: store only human-correction steps, segmenting contiguous human runs into
@@ -1475,13 +1641,9 @@ def load_precollected_hitl(
                         next_obs=next_obs,
                         done=float(bool(dones[t])),
                         truncated=0.0,
-                        episode_id=f"{demo}_h{seg}",
+                        episode_id=f"{episode_prefix}{demo}_h{seg}",
                         step_in_episode=seg_step,
-                        info={
-                            "intervention": INTERVENTION_LABEL,
-                            "episode_len": n,
-                            "episode_num_interventions": n_interv_ep,
-                        },
+                        info=_info(t, INTERVENTION_LABEL),
                     )
                     seg_step += 1
                     prev_human = True
@@ -1508,13 +1670,9 @@ def load_precollected_hitl(
                         next_obs=next_obs,
                         done=float(bool(dones[t])),
                         truncated=0.0,
-                        episode_id=f"{demo}_seg{seg}",
+                        episode_id=f"{episode_prefix}{demo}_seg{seg}",
                         step_in_episode=seg_step,
-                        info={
-                            "intervention": lab,
-                            "episode_len": n,
-                            "episode_num_interventions": n_interv_ep,
-                        },
+                        info=_info(t, lab),
                     )
                     seg_step += 1
                     prev_label = lab
@@ -1530,13 +1688,9 @@ def load_precollected_hitl(
                         next_obs=next_obs,
                         done=float(bool(dones[t])),
                         truncated=0.0,
-                        episode_id=str(demo),
+                        episode_id=f"{episode_prefix}{demo}",
                         step_in_episode=t,
-                        info={
-                            "intervention": int(interv[t]),
-                            "episode_len": n,
-                            "episode_num_interventions": n_interv_ep,
-                        },
+                        info=_info(t, int(interv[t])),
                     )
                 n_added += n
                 n_episodes += 1

@@ -24,10 +24,20 @@ monte_carlo_samples: 10                # K samples for the marginal probit MC es
 mc_num_inference_steps: 10             # number of Euler steps for the Monte-Carlo action sampling
 condition_intervention_on_action: true  # use the observed human action a_h on intervention steps
 condition_nonintervention_on_robot: true  # baseline = logged robot action's score on label-0 steps (instead of the sampled E_{a0~pi0} baseline)
+# Samples for the label-0 marginal E_a Phi(beta(ell(a,s) - w ell(a_robot,s)) - c): "training" (a ~ the
+# policy being trained, standard MILE) | "rollout" (a ~ the stored pool of the policy that produced
+# a_robot: "the accepted robot action beats its sibling robot actions"). "rollout" requires
+# condition_nonintervention_on_robot=true and use_stored_rollout_samples=true.
+nonintervention_marginal: training
+# [rollout only] true => stop-gradient through the sibling chunks' scores in the label-0 marginal: the
+# preference is met by raising ell(a_robot) only, never by fitting the siblings worse (see config).
+detach_rollout_marginal: false
 
 # Flow-MILE specific (flow-matching-loss log-prob proxy)
 score_monte_carlo_samples: 1           # flow-matching (t, x0) samples used to estimate ell(a, s)
 reference_relative_score: true        # use loss_0 - loss_theta instead of -loss_theta (needs rollout policy)
+shared_score_noise: false             # [reference_relative] score online + reference on the same (t, x0) draws (variance reduction)
+pre_intervention_window: 0            # drop label-0 rows within W steps before a takeover from the probit BCE (0 = off)
 
 # Collection-time rollout samples for the probit baseline (iterative-setting fix): store a pool of
 # rollout chunks per state at its collection round, randomly subsample instead of sampling the
@@ -53,7 +63,7 @@ score_gap_clip: 5.0                    # clip standardized gap to +/- this (<= 0
 
 # EMA of weights (used for inference/eval)
 use_ema: true
-ema_decay: 0.999
+ema_decay: 0.99
 
 # Regularization / anti-overfitting (parity with BC/Flow)
 obs_noise_std: 0.0

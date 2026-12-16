@@ -64,6 +64,7 @@ if "MUJOCO_GL" not in os.environ:
 import cv2  # noqa: F401  (import order matters; keep above torch)
 
 import json
+import random
 import sys
 from datetime import datetime
 
@@ -78,7 +79,13 @@ from tqdm import tqdm
 # Reuse train_hitl.py's run-dir helpers and collect_hitl_rollout.py's HDF5 writer.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_hitl_rollout import _read_source_env_args, _write_h5
-from train_hitl import _load_pretrain_cfg, _read_precollected_meta, _resolve_checkpoint_dir, _run_identity
+from train_hitl import (
+    _load_pretrain_cfg,
+    _max_episode_steps,
+    _read_precollected_meta,
+    _resolve_checkpoint_dir,
+    _run_identity,
+)
 
 from robometer_policy_learning.algorithms.flow_matching.modeling_flow import FlowMatchingActor
 from robometer_policy_learning.buffers.h5_replay_buffer import H5ReplayBuffer
@@ -221,7 +228,12 @@ def main(cfg: DictConfig):
     fd = cfg.flowdagger
     seed = int(OmegaConf.select(cfg, "hitl.seed", default=0))
     rng = np.random.default_rng(seed)
+    # Global RNGs too, as train_supervised.py: python random (buffers/samplers), numpy, torch + CUDA.
+    random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
     if OmegaConf.select(cfg, "hitl.segment_by_intervention", default=False):
         raise ValueError("hitl.segment_by_intervention=true splits episodes at takeovers, which hides the "
@@ -247,7 +259,7 @@ def main(cfg: DictConfig):
     # ---- Collection env (single, non-chunked; the worker chunks) ----
     env, _ = setup_robomimic_env(
         dataset_path=cfg.env.h5_dataset_path, n_envs=1, device=device, seed=seed,
-        max_episode_steps=cfg.env.max_episode_steps + 200, use_full_state=cfg.env.use_full_state,
+        max_episode_steps=_max_episode_steps(cfg, "hitl.max_episode_steps"), use_full_state=cfg.env.use_full_state,
         terminate_on_success=True, chunk_size=None, n_action_steps=1,
     )
     action_dim = int(env.single_action_space.shape[0])
@@ -259,6 +271,13 @@ def main(cfg: DictConfig):
         action_min = action_max = None
     chunk_size = OmegaConf.select(cfg, "training.chunk_size", default=None)
     n_exec = int(OmegaConf.select(cfg, "training.n_action_steps", default=1) or 1)
+    # Human windows shorter than this are dropped. Default (null) = n_action_steps: every action the steered
+    # policy executes from a window's start state is then a real human action; the repeat-last-action padding
+    # only fills the never-executed tail. Close to the official code, whose inverted chunks are full query_freq
+    # chunks (padded only at episode end). With delta-pose control a repeated action keeps moving, not holds.
+    _min_hw = OmegaConf.select(cfg, "flowdagger.min_human_window", default=None)
+    min_human_window = min(n_exec, actor.horizon) if _min_hw is None else int(_min_hw)
+    logger.info(f"flowdagger.min_human_window = {min_human_window} (horizon {actor.horizon}, n_action_steps {n_exec})")
     lowdim_stats = {}
     if bool(OmegaConf.select(cfg, "training.normalize_lowdim_obs", default=False)):
         lowdim_stats = H5ReplayBuffer(
@@ -356,7 +375,7 @@ def main(cfg: DictConfig):
         """build_round_samples + logging; saves ``<file_tag>_samples.h5``. Returns the samples (or None)."""
         samples, st = build_round_samples(
             buffer, actor, device, use_policy=policy, drop_pre_takeover_chunk=bool(fd.drop_pre_takeover_chunk),
-            human_window_stride=stride, min_human_window=int(fd.min_human_window), fp_iters=int(fd.fp_iters),
+            human_window_stride=stride, min_human_window=min_human_window, fp_iters=int(fd.fp_iters),
             mse_threshold=fd.inversion_mse_threshold, round_idx=round_idx,
         )
         if samples is None:
@@ -414,13 +433,15 @@ def main(cfg: DictConfig):
     precollected_samples = None
     if precollected:
         pre_buffer = _new_buffer()
-        for p in precollected:
-            pst = load_precollected_hitl(p, pre_buffer, lowdim_stats, remove_obs_keys)
+        for i_file, p in enumerate(precollected):
+            # Distinct episode ids per file: every file numbers its demos from demo_0.
+            prefix = f"f{i_file}_"
+            pst = load_precollected_hitl(p, pre_buffer, lowdim_stats, remove_obs_keys, episode_prefix=prefix)
             meta = _read_precollected_meta(p)
             same_policy = (meta.get("load_dir") is not None
                            and _run_identity(meta["load_dir"]) == _run_identity(load_dir)
                            and str(meta.get("checkpoint")) == str(OmegaConf.select(cfg, "checkpoint", default=None)))
-            n_noise = attach_recorded_noise(p, pre_buffer) if same_policy else 0
+            n_noise = attach_recorded_noise(p, pre_buffer, episode_prefix=prefix) if same_policy else 0
             logger.info(f"Precollected {p}: {pst['transitions']} transitions / {pst['episodes']} episodes "
                         f"({pst['human']} human); recorded noise for {n_noise} demos.")
             if not same_policy:
@@ -444,14 +465,14 @@ def main(cfg: DictConfig):
         eval_vectorization = "sync"
     eval_env, _ = setup_robomimic_env(
         dataset_path=cfg.env.h5_dataset_path, n_envs=int(OmegaConf.select(cfg, "eval.eval_num_envs", default=10)),
-        device=device, seed=seed + 14, max_episode_steps=cfg.env.max_episode_steps+200,
+        device=device, seed=seed + 14, max_episode_steps=_max_episode_steps(cfg, "eval.max_episode_steps"),
         use_full_state=cfg.env.use_full_state, terminate_on_success=True, chunk_size=chunk_size,
         n_action_steps=n_exec, vectorization=eval_vectorization,
     )
     eval_worker = BatchEvaluationWorker(
         eval_env=eval_env, device=device, num_episodes=int(cfg.eval.eval_num_episodes),
         record_video=cfg.eval.eval_record_video, logger=wandb_logger, lowdim_obs_stats=lowdim_stats,
-        max_episode_steps=int(cfg.env.max_episode_steps)+200,
+        max_episode_steps=_max_episode_steps(cfg, "eval.max_episode_steps"),
     )
 
     rollouts_per_iter = int(OmegaConf.select(cfg, "hitl.rollouts_per_iter", default=5))

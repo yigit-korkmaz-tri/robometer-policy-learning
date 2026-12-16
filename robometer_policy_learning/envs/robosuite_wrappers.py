@@ -124,12 +124,6 @@ class RobosuiteObsWrapper(gym.Wrapper):
         spaces = {
             "state": gym.spaces.Box(low=-np.inf, high=np.inf, shape=(state_dim,), dtype=np.float32),
         }
-        if expert_state_key is not None:
-            self._expert_state_keys = [k for k in proprio_keys if k in sample]
-            if expert_full_state and "object-state" in sample:
-                self._expert_state_keys.append("object-state")
-            expert_dim = int(sum(np.asarray(sample[k]).reshape(-1).shape[0] for k in self._expert_state_keys))
-            spaces[expert_state_key] = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(expert_dim,), dtype=np.float32)
         if render_cameras:
             spaces[self.image_obs_key] = gym.spaces.Box(
                 low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
@@ -138,6 +132,12 @@ class RobosuiteObsWrapper(gym.Wrapper):
             spaces[self.wrist_obs_key] = gym.spaces.Box(
                 low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
             )
+        if expert_state_key is not None:
+            self._expert_state_keys = [k for k in proprio_keys if k in sample]
+            if expert_full_state and "object-state" in sample:
+                self._expert_state_keys.append("object-state")
+            expert_dim = int(sum(np.asarray(sample[k]).reshape(-1).shape[0] for k in self._expert_state_keys))
+            spaces[expert_state_key] = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(expert_dim,), dtype=np.float32)
         self.observation_space = gym.spaces.Dict(spaces)
 
         # robosuite action space is symmetric; expose a Box matching action_spec.
@@ -156,14 +156,14 @@ class RobosuiteObsWrapper(gym.Wrapper):
             [np.asarray(raw_obs[k], dtype=np.float32).reshape(-1) for k in self._state_keys]
         ).astype(np.float32)
         obs = {"state": state}
-        if self.expert_state_key is not None:
-            obs[self.expert_state_key] = np.concatenate(
-                [np.asarray(raw_obs[k], dtype=np.float32).reshape(-1) for k in self._expert_state_keys]
-            ).astype(np.float32)
         if self.render_cameras:
             obs[self.image_obs_key] = self._format_image(raw_obs[self._image_key])
         if self._has_wrist:
             obs[self.wrist_obs_key] = self._format_image(raw_obs[self._wrist_image_key])
+        if self.expert_state_key is not None:
+            obs[self.expert_state_key] = np.concatenate(
+                [np.asarray(raw_obs[k], dtype=np.float32).reshape(-1) for k in self._expert_state_keys]
+            ).astype(np.float32)
         return obs
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):

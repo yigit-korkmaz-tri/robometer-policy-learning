@@ -15,6 +15,9 @@ checkpoint: 10000
 
 hitl:
   seed: 0
+  # Step cap of the collection env (also offline_mode='self' rollouts). null => the pretraining run's
+  # env.max_episode_steps.
+  max_episode_steps: null
   num_iterations: 10
   rollouts_per_iter: 5            # KEPT rollouts per iteration
   online_buffer_capacity: 500000  # per-iteration collection buffer
@@ -88,7 +91,7 @@ flowdagger:
   # dual buffer). null => uniform over all samples. Uniform when either kind is missing.
   human_ratio: 0.5
   # Within each kind, fraction from the newest iteration (null => uniform over iterations).
-  recent_round_ratio: 0.5
+  recent_round_ratio: null
   use_policy_samples: true        # false => train on inverted human corrections only
 
   # ---- sample construction ----
@@ -96,7 +99,11 @@ flowdagger:
   # Steps between consecutive human windows (each window = the next H human steps). 1 = a window at every
   # human step (cheap on robomimic); H = back-to-back chunks as on LIBERO.
   human_window_stride: 1
-  min_human_window: 1             # shorter windows (end of a takeover) are padded by repeating the last action
+  # Human windows shorter than this are dropped; kept short windows (end of a takeover) are padded to the
+  # horizon by repeating the last action. null => training.n_action_steps, so everything the steered policy
+  # executes from a window is real human action (the official code inverts full chunks, padding only at
+  # episode end). 1 = keep every window (the previous default).
+  min_human_window: null
   offline_window_stride: 1        # human_window_stride for inverted offline demos (pretraining / warmup)
 
   # ---- inversion of the Euler sampler (actor.num_inference_steps steps) ----
@@ -114,8 +121,10 @@ logging:
   log_level: "INFO"
 
 eval:
-  eval_num_episodes: 50
-  eval_num_envs: 10
+  # Step cap of the eval env (and its worker). null => the pretraining run's env.max_episode_steps.
+  max_episode_steps: null
+  eval_num_episodes: 100
+  eval_num_envs: 5
   eval_vectorization: sync        # sync | async
   eval_record_video: true
   eval_on_first_step: true        # eval the pretrained policy (init_noise) before any training

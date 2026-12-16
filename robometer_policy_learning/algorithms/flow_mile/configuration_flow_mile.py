@@ -70,6 +70,26 @@ class FlowMILEConfig(BaseAlgorithmConfig):
     # baseline E_{a0~pi0} ell(a0,s) is replaced by ell(a_logged, s) on non-intervention (label-0)
     # transitions (the analogue of condition_intervention_on_action for the robot term).
     condition_nonintervention_on_robot: bool = False
+    # Source of the action samples `a` in the non-intervention (label-0) marginal
+    #     p(nu=1 | s, a_r) = E_a Phi(beta * (ell(a, s) - w * ell(a_r, s)) - c):
+    #   "training" -> a ~ pi_theta, the policy being trained as the model of the human (MILE: the human's
+    #                 own, unobserved preferred action);
+    #   "rollout"  -> a ~ the stored collection-time pool at s, i.e. other actions the robot that
+    #                 produced a_r could have taken. Pushing p -> 0 then reads "the human preferred the
+    #                 accepted robot action over its sibling robot actions" (margin ~ c / beta), a
+    #                 relative preference rather than BC. Label-1 rows are unchanged. Requires
+    #                 condition_nonintervention_on_robot=True (else the gap compares rollout samples
+    #                 with a rollout-sample baseline and is zero-mean whatever theta is) and
+    #                 use_stored_rollout_samples=True (the samples must come from the policy that
+    #                 produced a_r, which fresh rollout_policy samples are not across rounds).
+    nonintervention_marginal: str = "training"
+    # [nonintervention_marginal="rollout" only] true => stop-gradient through the sibling robot chunks'
+    # scores ell(a_sib, s) in the label-0 marginal, so the preference "a_r over its siblings" can only be
+    # satisfied by raising ell(a_r, s) (bounded: flow_loss_theta >= 0) and never by fitting the siblings
+    # worse (unbounded). a_r and its siblings are i.i.d. draws of one policy, so without this the label-0
+    # term can collapse the velocity field around the policy's own mode. Label-1 rows are unchanged
+    # (their baseline keeps its gradient). The probit value itself is identical either way.
+    detach_rollout_marginal: bool = False
 
     # ----- Flow-matching log-prob proxy (flow-matching loss) -----
     # Flow-matching samples (t, x0) used to estimate the per-sample score ell(a, s).
@@ -78,6 +98,21 @@ class FlowMILEConfig(BaseAlgorithmConfig):
     # If True, use the reference-relative score ell_{theta,0} = loss_0 - loss_theta (online vs.
     # frozen rollout policy) instead of the plain score -loss_theta. Requires a rollout_policy.
     reference_relative_score: bool = True
+    # [reference_relative_score only] true => the online and the frozen reference velocity fields are
+    # scored on the SAME (t, x0) draws (common random numbers). ell = loss_0 - loss_theta is then a
+    # paired difference: the (t, x0) noise that both losses share cancels instead of adding up, so the
+    # per-sample score variance (which otherwise swamps the probit gap and pins Phi near 0.5) drops a lot.
+    # The estimator stays unbiased; only its variance changes.
+    shared_score_noise: bool = False
+
+    # ----- Pre-intervention window (reaction-delay label noise) -----
+    # Label-0 (accepted) rows within this many steps before the onset of a human takeover are dropped
+    # from the intervention BCE (but still scored, for diagnostics). The human was already reacting to
+    # those steps, so "accepted" is a noisy label exactly where the probit would flag the action as risky
+    # and the label-0 BCE would reinforce it hardest (SIRIUS gives them weight 0 for the same reason).
+    # The flag is written to each transition's info by the HITL loop (scripts/train_hitl.py).
+    # 0 disables it.
+    pre_intervention_window: int = 0
 
     # ----- Collection-time (offline) rollout samples for the probit baseline -----
     # When True, the rollout-policy samples used for the probit baseline E_{a0~pi0} ell(a0,s) are NOT

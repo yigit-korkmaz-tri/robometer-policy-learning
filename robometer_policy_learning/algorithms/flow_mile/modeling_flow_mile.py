@@ -19,6 +19,7 @@ MILE's marginal p(nu=1 | s), estimated by Monte Carlo samples from the trainable
 from __future__ import annotations
 
 import copy
+import math
 from typing import Optional, Union
 
 import numpy as np
@@ -42,23 +43,37 @@ EPS = 1e-4
 
 
 def _flow_matching_target(
-    actor: FlowMatchingActor, actions: torch.Tensor
+    actor: FlowMatchingActor,
+    actions: torch.Tensor,
+    noise: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Draw one conditional flow-matching sample for ``actions`` ``[B, H, A]``.
 
     Returns ``(x_t, t, target)`` where ``x0 ~ N(0, I)``, ``t ~ U(0, 1)`` per-sample,
     ``x_t = (1 - (1 - sigma_min) t) x0 + t * actions`` is the OT interpolant, and
     ``target = actions - (1 - sigma_min) x0`` is the (constant) target velocity. ``t`` is
-    returned as ``[B]`` for the network's time embedding.
+    returned as ``[B]`` for the network's time embedding. ``noise=(x0, t)`` reuses a pre-drawn pair
+    instead (common random numbers across actors, see ``shared_score_noise``).
     """
     sigma_min = float(actor.sigma_min)
     batch_size = actions.shape[0]
-    x0 = torch.randn_like(actions)
-    t = torch.rand(batch_size, device=actions.device)
+    if noise is None:
+        x0 = torch.randn_like(actions)
+        t = torch.rand(batch_size, device=actions.device)
+    else:
+        x0, t = noise
     t_expand = t.view(batch_size, *([1] * (actions.dim() - 1)))
     x_t = (1.0 - (1.0 - sigma_min) * t_expand) * x0 + t_expand * actions
     target = actions - (1.0 - sigma_min) * x0
     return x_t, t, target
+
+
+# Per-transition info key (bool) the HITL loop sets on label-0 steps within the pre-takeover window.
+PRE_INTERVENTION_INFO_KEY = "pre_intervention"
+
+
+def _normal_pdf(x: torch.Tensor) -> torch.Tensor:
+    return torch.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
 class FlowMILE(BaseAlgorithm):
@@ -81,6 +96,10 @@ class FlowMILE(BaseAlgorithm):
       velocity field on actions sampled from the rollout policy
     * anchor_monte_carlo_samples: number of action chunks sampled from the frozen rollout policy (per
       state) that the anchor loss matches velocity fields on
+    * nonintervention_marginal: "training" (MILE: label-0 marginal over pi_theta) or "rollout" (over the
+      stored sibling robot actions of the policy that produced the logged robot action)
+    * detach_rollout_marginal: with the "rollout" marginal, stop-gradient through the sibling scores so
+      the label-0 preference only raises the logged robot action's score
     * normalize_score_gaps: standardize the probit score gap by an EMA running mean/std before
       applying probit_scale / intervention_cost (with score_gap_ema_decay, score_gap_norm_eps,
       score_gap_std_min, score_gap_clip)
@@ -150,6 +169,10 @@ class FlowMILE(BaseAlgorithm):
             config.condition_nonintervention_on_robot
         )
         self.reference_relative_score = bool(config.reference_relative_score)
+        self.shared_score_noise = bool(getattr(config, "shared_score_noise", False))
+        self.pre_intervention_window = int(getattr(config, "pre_intervention_window", 0))
+        # Per-row label-0/label-1 stats from the latest _compute_intervention_probs (diagnostics only).
+        self._last_row_stats = {}
         # Collection-time rollout-sample pool for the probit baseline (see config + precompute_rollout_samples).
         # When enabled, each state's baseline negatives are drawn from a frozen pool stored on the
         # transition's info dict (under self.stored_rollout_key) at its collection round, rather than
@@ -165,6 +188,33 @@ class FlowMILE(BaseAlgorithm):
                 "fixed_initial_rollout_policy=true requires use_stored_rollout_samples=true: without "
                 "collection-time pools the probit baseline would be sampled from the initial policy even "
                 "for data collected by later policies."
+            )
+        # Source of the label-0 marginal's action samples (see config): the trained policy, or the stored
+        # pool of the policy that produced the logged robot action.
+        self.nonintervention_marginal = str(config.nonintervention_marginal).lower()
+        if self.nonintervention_marginal not in ("training", "rollout"):
+            raise ValueError(
+                f"nonintervention_marginal must be 'training' or 'rollout', got {config.nonintervention_marginal!r}."
+            )
+        if self.nonintervention_marginal == "rollout":
+            missing = [
+                name for name, on in (
+                    ("condition_nonintervention_on_robot", self.condition_nonintervention_on_robot),
+                    ("use_stored_rollout_samples", self.use_stored_rollout_samples),
+                ) if not on
+            ]
+            if missing:
+                raise ValueError(
+                    "nonintervention_marginal='rollout' requires " + " and ".join(f"{m}=true" for m in missing)
+                    + ": the sibling robot actions are compared against the logged robot action, and must come "
+                    "from the stored pool of the policy that produced it."
+                )
+        # Stop-gradient through the label-0 sibling scores (rollout marginal only; see config).
+        self.detach_rollout_marginal = bool(getattr(config, "detach_rollout_marginal", False))
+        if self.detach_rollout_marginal and self.nonintervention_marginal != "rollout":
+            print(
+                "FlowMILE: WARNING detach_rollout_marginal=true has no effect unless "
+                "nonintervention_marginal='rollout'."
             )
         # Fraction of the last batch's probit baseline that used stored (vs fresh fallback) samples.
         self._last_stored_sample_frac = float("nan")
@@ -210,7 +260,11 @@ class FlowMILE(BaseAlgorithm):
         print(f"FlowMILE: lambda_intervention={self.lambda_intervention}")
         print(f"FlowMILE: condition_intervention_on_action={self.condition_intervention_on_action}")
         print(f"FlowMILE: condition_nonintervention_on_robot={self.condition_nonintervention_on_robot}")
+        print(f"FlowMILE: nonintervention_marginal={self.nonintervention_marginal}")
+        print(f"FlowMILE: detach_rollout_marginal={self.detach_rollout_marginal}")
         print(f"FlowMILE: reference_relative_score={self.reference_relative_score}")
+        print(f"FlowMILE: shared_score_noise={self.shared_score_noise}")
+        print(f"FlowMILE: pre_intervention_window={self.pre_intervention_window}")
         print(f"FlowMILE: use_stored_rollout_samples={self.use_stored_rollout_samples}")
         if self.use_stored_rollout_samples:
             print(f"FlowMILE: stored_rollout_pool_size={self.stored_rollout_pool_size}")
@@ -339,40 +393,57 @@ class FlowMILE(BaseAlgorithm):
                 written += 1
         return written
 
-    def _apply_stored_rollout_samples(
-        self, fresh_samples: torch.Tensor, batch: dict
+    def _gather_stored_rollout_samples(
+        self, obs: Union[dict, torch.Tensor], batch: dict, rows: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """Substitute stored collection-time samples into the fresh rollout-sample tensor.
+        """Probit-baseline chunks ``[K, B, H, A]`` from the stored collection-time pools.
 
-        ``fresh_samples`` ``[K, B, H, A]`` are the current-policy chunks drawn in ``train_step``. For
-        each batch row whose sampled transition carries a stored pool (written by
-        :meth:`precompute_rollout_samples`), randomly draw ``K`` chunks from that ``[N, H, A]`` pool
-        (without replacement when ``N >= K``, else with replacement) and overwrite that row; rows
-        without a pool (e.g. offline anchor demos) keep the fresh current-policy samples. Records the
-        substituted fraction for logging. Returns a new ``[K, B, H, A]`` tensor.
+        For each needed batch row (``rows``, a ``[B]`` bool mask; None => all) whose transition carries a
+        stored pool (written by :meth:`precompute_rollout_samples`), randomly draw
+        ``K = monte_carlo_samples`` chunks from that ``[N, H, A]`` pool (without replacement when
+        ``N >= K``, else with replacement). Needed rows without a pool are sampled fresh from the frozen
+        rollout policy, so a fully pooled batch costs no ODE sampling at all. Rows outside ``rows`` (the
+        offline rows the probit skips) are left as zeros and never sampled. Records the pooled fraction
+        of the needed rows for logging.
         """
         info = batch.get("info")
-        K, B = fresh_samples.shape[0], fresh_samples.shape[1]
-        if not isinstance(info, (list, tuple)) or len(info) != B:
-            self._last_stored_sample_frac = 0.0
-            return fresh_samples
-
-        out = fresh_samples.clone()
+        K = self.monte_carlo_samples
         key = self.stored_rollout_key
-        substituted = 0
-        for b, d in enumerate(info):
-            if not (isinstance(d, dict) and key in d):
+        if isinstance(info, (list, tuple)):
+            pools = [d.get(key) if isinstance(d, dict) else None for d in info]
+        else:
+            pools = []
+        B = len(pools)
+        if B == 0:  # no per-row info to read pools from: everything is sampled fresh
+            self._last_stored_sample_frac = 0.0
+            return self._sample_policy_actions(self.rollout_policy, obs, K)
+
+        needed = [True] * B if rows is None else [bool(r) for r in rows.tolist()]
+        out_rows = []
+        for pool, need in zip(pools, needed, strict=True):
+            if not need:
+                out_rows.append(torch.zeros(K, self.horizon, self.online_actor.action_dim, device=self.device))
                 continue
-            pool = torch.as_tensor(np.asarray(d[key], dtype=np.float32), device=self.device)  # [N, H, A]
+            if pool is None:
+                out_rows.append(None)
+                continue
+            pool = torch.as_tensor(np.asarray(pool, dtype=np.float32), device=self.device)  # [N, H, A]
             n_pool = pool.shape[0]
             if n_pool >= K:
                 idx = torch.randperm(n_pool, device=self.device)[:K]  # K distinct draws
             else:
                 idx = torch.randint(n_pool, (K,), device=self.device)  # with replacement
-            out[:, b] = pool[idx]
-            substituted += 1
-        self._last_stored_sample_frac = substituted / B if B else float("nan")
-        return out
+            out_rows.append(pool[idx])
+        missing = [b for b, r in enumerate(out_rows) if r is None]
+        if missing:
+            mask = torch.zeros(B, dtype=torch.bool, device=self.device)
+            mask[missing] = True
+            fresh = self._sample_policy_actions(self.rollout_policy, self._index_obs(obs, mask), K)  # [K, M, H, A]
+            for j, b in enumerate(missing):
+                out_rows[b] = fresh[:, j]
+        n_needed = sum(needed)
+        self._last_stored_sample_frac = (n_needed - len(missing)) / n_needed if n_needed else float("nan")
+        return torch.stack(out_rows, dim=1)  # [K, B, H, A]
 
     def _prepare_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """Coerce buffer actions into ``(B, horizon, action_dim)``."""
@@ -435,23 +506,41 @@ class FlowMILE(BaseAlgorithm):
         actor: FlowMatchingActor,
         global_cond: torch.Tensor,
         actions: torch.Tensor,
+        noise: Optional[list] = None,
     ) -> torch.Tensor:
         """Per-row flow-matching loss using a PRECOMPUTED global conditioning.
 
         ``actions`` ``[N, horizon, action_dim]`` and ``global_cond`` ``[N, cond]`` share the leading
         batch dim ``N`` (``N`` may be ``K*B`` for stacked scoring). The obs encode is done by the
         caller so it is not repeated per Monte Carlo sample / per stacked sample. Returns ``[N]``.
+        ``noise`` (from :meth:`_draw_score_noise`) pins the ``(x0, t)`` draws; None => fresh draws.
         """
         actions = self._prepare_actions(actions)
+        if noise is None:
+            noise = [None] * self.score_monte_carlo_samples
 
         losses = []
-        for _ in range(self.score_monte_carlo_samples):
-            x_t, t, target = _flow_matching_target(actor, actions)
+        for nz in noise:
+            x_t, t, target = _flow_matching_target(actor, actions, noise=nz)
             v_pred = actor.predict_velocity(x_t, t, global_cond)
             per_element = (v_pred - target).pow(2)
             losses.append(self._flatten_score_shape(per_element))
 
         return torch.stack(losses, dim=0).mean(dim=0)
+
+    def _draw_score_noise(self, actions: torch.Tensor) -> Optional[list]:
+        """``score_monte_carlo_samples`` ``(x0, t)`` pairs for ``actions``, or None when not shared.
+
+        Only used with ``shared_score_noise`` + ``reference_relative_score``, so the online and the
+        reference loss in ``ell = loss_0 - loss_theta`` see identical noise and their shared part cancels.
+        """
+        if not (self.shared_score_noise and self.reference_relative_score):
+            return None
+        actions = self._prepare_actions(actions)
+        return [
+            (torch.randn_like(actions), torch.rand(actions.shape[0], device=actions.device))
+            for _ in range(self.score_monte_carlo_samples)
+        ]
 
     def _flow_losses(
         self,
@@ -487,14 +576,17 @@ class FlowMILE(BaseAlgorithm):
         The reference-relative variant is positive when the online actor's velocity field fits the
         action better than the frozen rollout policy/reference.
         """
-        theta_loss = self._flow_losses(self.online_actor, obs, actions)
         if not self.reference_relative_score:
-            return -theta_loss
+            return -self._flow_losses(self.online_actor, obs, actions)
 
         if self.rollout_policy is None:
             raise RuntimeError("reference_relative_score=True requires a frozen rollout_policy.")
+        noise = self._draw_score_noise(actions)
+        theta_loss = self._flow_losses_with_cond(self.online_actor, self.online_actor.encode_obs(obs), actions, noise)
         with torch.no_grad():
-            ref_loss = self._flow_losses(self.rollout_policy, obs, actions)
+            ref_loss = self._flow_losses_with_cond(
+                self.rollout_policy, self.rollout_policy.encode_obs(obs), actions, noise
+            )
         return ref_loss - theta_loss
 
     def _score_stacked_actions(
@@ -517,7 +609,8 @@ class FlowMILE(BaseAlgorithm):
         # encode_obs(obs) is [B, cond]; .repeat(K, 1) tiles the whole obs block K times, so row
         # (k*B + b) is conditioned on obs b — matching the reshape order above.
         online_cond = self.online_actor.encode_obs(obs).repeat(K, 1)  # [K*B, cond]
-        theta_loss = self._flow_losses_with_cond(self.online_actor, online_cond, flat)  # [K*B]
+        noise = self._draw_score_noise(flat)  # None unless shared_score_noise
+        theta_loss = self._flow_losses_with_cond(self.online_actor, online_cond, flat, noise)  # [K*B]
         if not self.reference_relative_score:
             return (-theta_loss).reshape(K, B)
 
@@ -525,7 +618,7 @@ class FlowMILE(BaseAlgorithm):
             raise RuntimeError("reference_relative_score=True requires a frozen rollout_policy.")
         with torch.no_grad():
             ref_cond = self.rollout_policy.encode_obs(obs).repeat(K, 1)
-            ref_loss = self._flow_losses_with_cond(self.rollout_policy, ref_cond, flat)
+            ref_loss = self._flow_losses_with_cond(self.rollout_policy, ref_cond, flat, noise)
         return (ref_loss - theta_loss).reshape(K, B)
 
     def _compute_anchor_loss(
@@ -605,7 +698,51 @@ class FlowMILE(BaseAlgorithm):
         interventions: Optional[torch.Tensor] = None,
         rollout_samples: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute MILE intervention probabilities for flow-matching actors.
+        """MILE intervention probabilities ``[B]``, computed on the online (label-0/1) rows only.
+
+        Offline (label-2) rows never enter the intervention BCE, so nothing of the probit is computed for
+        them: no baseline, no marginal, and they are left out of the score-gap normalization stats, the
+        probit diagnostics and the proximal penalty. Their entries are NaN. With ``interventions=None``
+        every row is treated as online. See :meth:`_compute_intervention_probs_on_rows` for the model.
+        """
+        if self.rollout_policy is None:
+            raise RuntimeError(
+                "FlowMILE requires a frozen rollout_policy. Call set_rollout_policy() before training."
+            )
+        if interventions is None:
+            return self._compute_intervention_probs_on_rows(obs, actions, interventions, rollout_samples)
+        rows = interventions < 1.5
+        if rows.all():  # online-only batch: no reindexing
+            return self._compute_intervention_probs_on_rows(obs, actions, interventions, rollout_samples)
+
+        probs = torch.full(interventions.shape, float("nan"), device=self.device)
+        if not rows.any():
+            self._last_score_diagnostics = {}
+            self._last_probit_diagnostics = {}
+            self._last_row_stats = {}
+            self._finalize_proximal_loss({})
+            return probs
+        probs[rows] = self._compute_intervention_probs_on_rows(
+            self._index_obs(obs, rows),
+            None if actions is None else actions[rows],
+            interventions[rows],
+            None if rollout_samples is None else rollout_samples[:, rows],
+        )
+        # Re-index the per-row diagnostics to the full batch (offline rows stay NaN).
+        for k, v in list(self._last_row_stats.items()):
+            full = torch.full(interventions.shape, float("nan"), device=self.device)
+            full[rows] = v
+            self._last_row_stats[k] = full
+        return probs
+
+    def _compute_intervention_probs_on_rows(
+        self,
+        obs: Union[dict, torch.Tensor],
+        actions: Optional[torch.Tensor] = None,
+        interventions: Optional[torch.Tensor] = None,
+        rollout_samples: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute MILE intervention probabilities for flow-matching actors on the given (online) rows.
 
         No-intervention uses the marginal:
             p(nu=1|s) = E_{a~pi_theta} Phi(beta(ell(a,s) - E_{a0~pi0}ell(a0,s)) - c)
@@ -615,55 +752,94 @@ class FlowMILE(BaseAlgorithm):
 
         If ``condition_nonintervention_on_robot`` is true, the baseline E_{a0~pi0}ell(a0,s) is
         replaced by the logged robot action's score ell(a_logged,s) on non-intervention (label-0)
-        transitions (label-1/2 keep the sampled baseline).
+        transitions (label-1 keeps the sampled baseline); the sampled chunks of label-0 rows are then
+        never scored.
 
-        ``rollout_samples`` ``[K, B, H, A]`` lets the caller pass frozen-rollout chunks already drawn
-        this step (reused for the anchor loss / diagnostics) so the ODE sampling is not repeated; when
-        None they are sampled here.
+        If additionally ``nonintervention_marginal == 'rollout'``, the label-0 marginal samples come from
+        the state's stored pool (sibling actions of the policy that produced a_r) instead of pi_theta:
+            p(nu=1|s,a_r) = E_{a~pool(s)} Phi(beta(ell(a,s) - w ell(a_r,s)) - c)
+
+        ``rollout_samples`` ``[K, B, H, A]`` lets the caller pass baseline chunks already drawn this
+        step (fresh, or from the stored pools) so the ODE sampling is not repeated; when None they are
+        sampled here, for the sampled-baseline rows only.
         """
-        if self.rollout_policy is None:
-            raise RuntimeError(
-                "FlowMILE requires a frozen rollout_policy. Call set_rollout_policy() before training."
-            )
-
-        # Robot/mental-model expectation under frozen rollout policy.
-        if rollout_samples is None:
-            rollout_samples = self._sample_policy_actions(
-                self.rollout_policy,
-                obs,
-                self.monte_carlo_samples,
-            )  # [K, B, H, A]
-        rollout_scores = self._score_stacked_actions(obs, rollout_samples)  # [K, B]
-        expected_rollout_score = rollout_scores.mean(dim=0)  # [B]
-
-        # Proximal regularizer
-        compute_proximal = self.proximal_loss_weight > 0.0
-        proximal_terms = {}
-
-        # Debug: raw (pre-probit) score means. The rollout baseline E_{a0~pi0} ell(a0,s) is recorded
-        # here; the observed human-correction score is added below when it is computed.
-        self._last_score_diagnostics = {
-            "expected_rollout_score_mean": float(expected_rollout_score.mean().item()),
-        }
-
         # Optionally replace the sampled rollout baseline E_{a0~pi0} ell(a0,s) with the score of the
         # actual LOGGED robot action on non-intervention (label-0) transitions. This conditions the
         # "robot did fine" baseline on what the robot actually did (the analogue of
         # condition_intervention_on_action for the robot term) instead of marginalizing over sampled
-        # rollout chunks. Only label-0 entries are overwritten; label-1/2 keep the sampled baseline.
+        # rollout chunks. Only label-0 entries use it; label-1/2 keep the sampled baseline.
+        robot_mask = None
         if self.condition_nonintervention_on_robot:
             if actions is None or interventions is None:
                 raise ValueError(
                     "condition_nonintervention_on_robot=True requires actions and interventions."
                 )
-            nonintervention_mask = interventions < 0.5
-            if nonintervention_mask.any():
-                robot_scores = self._action_scores(obs, self._prepare_actions(actions))  # [B]
-                self._last_score_diagnostics["nonintervention_robot_score_mean"] = float(
-                    robot_scores[nonintervention_mask].mean().item()
+            robot_mask = interventions < 0.5
+
+        # Rows that use the sampled baseline (None => all). Label-0 rows with a robot-action baseline
+        # are excluded up front: their sampled chunks would only be scored to be overwritten, and the
+        # scoring passes (with grad) are a large share of a train step.
+        sampled_mask = None if robot_mask is None else ~robot_mask
+        sampled_obs = obs if sampled_mask is None else self._index_obs(obs, sampled_mask)
+
+        # nonintervention_marginal='rollout': label-0 rows score their stored sibling robot chunks as the
+        # marginal samples. Taken here, before the baseline slicing below drops those rows (their pool
+        # chunks are gathered either way; with the default 'training' they go unused).
+        pool_marginal_samples = None
+        if self.nonintervention_marginal == "rollout" and robot_mask.any():
+            if rollout_samples is None:
+                raise ValueError(
+                    "nonintervention_marginal='rollout' needs the stored-pool chunks passed as rollout_samples "
+                    "(train_step gathers them with use_stored_rollout_samples=True)."
                 )
-                expected_rollout_score = expected_rollout_score.clone()
-                expected_rollout_score[nonintervention_mask] = robot_scores[nonintervention_mask]
+            pool_marginal_samples = rollout_samples[:, robot_mask]  # [K, B_r, H, A]
+
+        # Robot/mental-model expectation under frozen rollout policy, on the sampled-baseline rows.
+        sampled_baseline = None
+        if sampled_mask is None or sampled_mask.any():
+            if rollout_samples is None:
+                rollout_samples = self._sample_policy_actions(
+                    self.rollout_policy,
+                    sampled_obs,
+                    self.monte_carlo_samples,
+                )  # [K, B_s, H, A]
+            elif sampled_mask is not None:
+                rollout_samples = rollout_samples[:, sampled_mask]  # [K, B, H, A] -> [K, B_s, H, A]
+            rollout_scores = self._score_stacked_actions(sampled_obs, rollout_samples)  # [K, B_s]
+            sampled_baseline = rollout_scores.mean(dim=0)  # [B_s]
+
+        # Per-row diagnostics (detached, NaN where undefined): "w" = the effective BC weight the probit
+        # BCE puts on the row's own action (d BCE / d ell, see below); "rank_acc" = fraction of label-0
+        # siblings the accepted robot action outscores.
+        n_rows = interventions.shape[0] if interventions is not None else None
+        row_w = None if n_rows is None else torch.full((n_rows,), float("nan"), device=self.device)
+        row_rank = None if n_rows is None else torch.full((n_rows,), float("nan"), device=self.device)
+
+        # Debug: raw (pre-probit) score means. The sampled rollout baseline E_{a0~pi0} ell(a0,s) is
+        # averaged over the rows that use it (label 1 only, when conditioning label 0 on the robot
+        # action); the observed human-correction score is added below when it is computed.
+        self._last_score_diagnostics = {}
+        if sampled_baseline is not None:
+            self._last_score_diagnostics["expected_rollout_score_mean"] = float(sampled_baseline.mean().item())
+
+        if robot_mask is None:
+            expected_rollout_score = sampled_baseline  # [B]
+        else:
+            expected_rollout_score = torch.zeros(robot_mask.shape[0], device=self.device)  # [B]
+            if sampled_baseline is not None:
+                expected_rollout_score[sampled_mask] = sampled_baseline
+            if robot_mask.any():
+                robot_scores = self._action_scores(
+                    self._index_obs(obs, robot_mask), self._prepare_actions(actions)[robot_mask]
+                )  # [B_r]
+                self._last_score_diagnostics["nonintervention_robot_score_mean"] = float(
+                    robot_scores.mean().item()
+                )
+                expected_rollout_score[robot_mask] = robot_scores
+
+        # Proximal regularizer
+        compute_proximal = self.proximal_loss_weight > 0.0
+        proximal_terms = {}
 
         # Proximal on the baseline term of the probit difference (post robot-substitution).
         if compute_proximal:
@@ -673,18 +849,36 @@ class FlowMILE(BaseAlgorithm):
         # The expectation is over the trainable policy.  Even when EMA is enabled, use
         # online_actor here; EMA is only for deployment/evaluation.  sample_actions() itself
         # is no_grad in FlowMatchingActor, so gradients flow only through the score evaluation below.
-        training_samples = self._sample_policy_actions(
-            self.online_actor,
-            obs,
-            self.monte_carlo_samples,
-        )
-        training_scores = self._score_stacked_actions(obs, training_samples)  # [K, B]
+        # With nonintervention_marginal='rollout', label-0 rows use their stored sibling robot chunks
+        # instead (fixed samples, so their gradient is exact), and the trainable policy is sampled only
+        # for the remaining (label-1) rows.
+        if pool_marginal_samples is None:
+            training_samples = self._sample_policy_actions(
+                self.online_actor,
+                obs,
+                self.monte_carlo_samples,
+            )
+            marginal_scores = self._score_stacked_actions(obs, training_samples)  # [K, B]
+        else:
+            train_rows = ~robot_mask
+            marginal_scores = torch.zeros(self.monte_carlo_samples, robot_mask.shape[0], device=self.device)
+            if train_rows.any():
+                train_obs = self._index_obs(obs, train_rows)
+                training_samples = self._sample_policy_actions(self.online_actor, train_obs, self.monte_carlo_samples)
+                marginal_scores[:, train_rows] = self._score_stacked_actions(train_obs, training_samples)
+            # detach_rollout_marginal: the siblings are i.i.d. with a_r, so the only way to widen the gap
+            # through them is to fit the policy's own mode worse (unbounded); score them without grad so
+            # the label-0 preference moves the policy toward a_r instead. Also skips their backward pass.
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not self.detach_rollout_marginal):
+                pool_scores = self._score_stacked_actions(self._index_obs(obs, robot_mask), pool_marginal_samples)
+            marginal_scores[:, robot_mask] = pool_scores  # [K, B_r]
+            self._last_score_diagnostics["rollout_marginal_score_mean"] = float(pool_scores.mean().item())
 
-        # Proximal on the marginal term of the probit difference.
+        # Proximal on the marginal term of the probit difference (whichever source its samples come from).
         if compute_proximal:
-            proximal_terms["training"] = proximal_score_loss(training_scores)
+            proximal_terms["training"] = proximal_score_loss(marginal_scores)
 
-        probit_diff_marginal = training_scores - self.expected_rollout_score_weight * expected_rollout_score.unsqueeze(0)  # [K, B]
+        probit_diff_marginal = marginal_scores - self.expected_rollout_score_weight * expected_rollout_score.unsqueeze(0)  # [K, B]
 
         # Optionally standardize the score gap by its EMA running mean/std before the probit, so
         # probit_scale / intervention_cost are decoupled from the absolute (drifting) scale of the
@@ -699,6 +893,18 @@ class FlowMILE(BaseAlgorithm):
         self._last_probit_diagnostics = probit_cdf_diagnostics(probit_diff_marginal, probit_arg_marginal)
 
         intervention_probs = normal_cdf(probit_arg_marginal).mean(dim=0)  # [B]
+
+        # Label-0 rows with the rollout marginal: BCE = -log(1 - p0), p0 = mean_k Phi(z_k) with
+        # z_k = beta (ell(a_k) - ell(a_r)) - c, so d BCE / d ell(a_r) = -beta mean_k phi(z_k) / (1 - p0):
+        # weighted BC on a_r with weight w0 (exact for normalize_score_gaps=false; else also / std).
+        if pool_marginal_samples is not None and row_w is not None:
+            with torch.no_grad():
+                z0 = probit_arg_marginal[:, robot_mask].detach()  # [K, B_r]
+                p0 = intervention_probs[robot_mask].detach().clamp(EPS, 1.0 - EPS)
+                row_w[robot_mask] = self.probit_scale * _normal_pdf(z0).mean(dim=0) / (1.0 - p0)
+                row_rank[robot_mask] = (
+                    marginal_scores[:, robot_mask].detach() < expected_rollout_score[robot_mask].detach().unsqueeze(0)
+                ).float().mean(dim=0)
 
         if self.condition_intervention_on_action:
             if actions is None or interventions is None:
@@ -729,6 +935,15 @@ class FlowMILE(BaseAlgorithm):
                 observed_probs = normal_cdf(probit_arg_observed)
                 intervention_probs = intervention_probs.clone()
                 intervention_probs[observed_intervention_mask] = observed_probs[observed_intervention_mask]
+                # Label 1: BCE = -log Phi(z1) => BC weight on a_h is beta phi(z1) / Phi(z1) (inverse Mills).
+                if row_w is not None:
+                    with torch.no_grad():
+                        z1 = probit_arg_observed[observed_intervention_mask].detach()
+                        row_w[observed_intervention_mask] = (
+                            self.probit_scale * _normal_pdf(z1) / normal_cdf(z1).clamp_min(EPS)
+                        )
+
+        self._last_row_stats = {} if row_w is None else {"w": row_w, "rank_acc": row_rank}
 
         self._finalize_proximal_loss(proximal_terms)
         return intervention_probs.clamp(EPS, 1.0 - EPS)
@@ -754,6 +969,14 @@ class FlowMILE(BaseAlgorithm):
         global_cond = self.online_actor.encode_obs(selected_obs)
         v_pred = self.online_actor.predict_velocity(x_t, t, global_cond)
         return F.mse_loss(v_pred, target), v_pred.mean()
+
+    def _pre_intervention_mask(self, batch: dict, interventions: torch.Tensor) -> torch.Tensor:
+        """``[B]`` bool: label-0 rows whose info carries the HITL loop's ``pre_intervention`` flag."""
+        info = batch.get("info")
+        if not isinstance(info, (list, tuple)) or len(info) != interventions.shape[0]:
+            return torch.zeros_like(interventions, dtype=torch.bool)
+        flags = [bool(d.get(PRE_INTERVENTION_INFO_KEY, False)) if isinstance(d, dict) else False for d in info]
+        return torch.tensor(flags, dtype=torch.bool, device=interventions.device) & (interventions < 0.5)
 
     @staticmethod
     def _index_obs(obs: Union[dict, torch.Tensor], mask: torch.Tensor) -> Union[dict, torch.Tensor]:
@@ -786,6 +1009,7 @@ class FlowMILE(BaseAlgorithm):
         expected_rollout_score_means = []
         observed_human_score_means = []
         nonintervention_robot_score_means = []  # logged robot-action score on label-0 (when conditioning on it)
+        rollout_marginal_score_means = []  # sibling robot-chunk score on label-0 (nonintervention_marginal='rollout')
         expert_action_means = []
         sample_mse_errors = []
         unnormalized_sample_mse_errors = []
@@ -803,6 +1027,11 @@ class FlowMILE(BaseAlgorithm):
         # Fraction of the probit baseline that used stored collection-time pools (vs fresh fallback);
         # only meaningful when use_stored_rollout_samples=True.
         stored_sample_fracs = []
+        # Pre-intervention diagnostics: effective BC weight, sibling-rank accuracy and p(nu=1) split
+        # into label-0 rows inside / outside the pre-takeover window, plus label-1 rows.
+        row_diag = {k: [] for k in (
+            "w_policy", "w_pre", "w_human", "rank_acc_policy", "rank_acc_pre", "iprob_pre", "pre_frac",
+        )}
 
         gradient_steps = int(self.config.num_updates_per_train_step)
 
@@ -834,19 +1063,26 @@ class FlowMILE(BaseAlgorithm):
                 if action_mask.any():
                     actions[action_mask] = actions[action_mask] + torch.randn_like(actions[action_mask]) * self.config.action_noise_std
 
-            # Sample frozen rollout-policy chunks ONCE this step; reused by the anchor loss and the
-            # rollout-score diagnostic (and, unless stored samples are used, the probit baseline).
-            rollout_samples = self._sample_policy_actions(
-                self.rollout_policy, obs, self.monte_carlo_samples
-            )  # [K, B, H, A]
-
-            # Probit baseline samples: with use_stored_rollout_samples, substitute each row's stored
-            # collection-time pool (randomly subsampled) for the rows that carry one; otherwise use
-            # the fresh current-policy samples. The fresh samples are still used below for the anchor
-            # loss and the rollout-score diagnostic regardless.
+            # Fresh frozen rollout-policy chunks are an ODE integration per chunk, so draw only what this
+            # step consumes. Without stored pools, the probit baseline needs all K = monte_carlo_samples
+            # and the anchor loss / rollout-score diagnostic reuse them. With stored pools, the baseline
+            # comes from the pools (fresh only for rows lacking one), so the fresh draw shrinks to the
+            # anchor's anchor_monte_carlo_samples (none when the anchor is off; the diagnostic then
+            # draws its own single chunk on logging steps).
             if self.use_stored_rollout_samples:
-                probit_rollout_samples = self._apply_stored_rollout_samples(rollout_samples, batch)
+                # Only online rows: offline (label-2) rows are skipped by the probit.
+                probit_rollout_samples = self._gather_stored_rollout_samples(
+                    obs, batch, rows=online_mask
+                )  # [K, B, H, A]
+                rollout_samples = (
+                    self._sample_policy_actions(self.rollout_policy, obs, self.anchor_monte_carlo_samples)
+                    if self.anchor_loss_weight > 0.0
+                    else None
+                )  # [n_anchor, B, H, A] or None
             else:
+                rollout_samples = self._sample_policy_actions(
+                    self.rollout_policy, obs, self.monte_carlo_samples
+                )  # [K, B, H, A]
                 probit_rollout_samples = rollout_samples
 
             intervention_probs = self._compute_intervention_probs(
@@ -866,11 +1102,18 @@ class FlowMILE(BaseAlgorithm):
             nonintervention_robot_score_means.append(
                 self._last_score_diagnostics.get("nonintervention_robot_score_mean", np.nan)
             )
+            rollout_marginal_score_means.append(
+                self._last_score_diagnostics.get("rollout_marginal_score_mean", np.nan)
+            )
 
-            if online_mask.any():
+            # Label-0 rows inside the pre-takeover window (flag written by the HITL loop) are dropped
+            # from the BCE when pre_intervention_window > 0: "accepted" is a noisy label there.
+            pre_mask = self._pre_intervention_mask(batch, interventions)
+            bce_mask = online_mask & ~pre_mask if self.pre_intervention_window > 0 else online_mask
+            if bce_mask.any():
                 intervention_loss = F.binary_cross_entropy(
-                    intervention_probs[online_mask],
-                    interventions[online_mask],
+                    intervention_probs[bce_mask],
+                    interventions[bce_mask],
                 )
             else:
                 intervention_loss = torch.zeros((), device=self.device)
@@ -917,6 +1160,16 @@ class FlowMILE(BaseAlgorithm):
             iprob_human_means.append(iprob[human_mask].mean().item() if human_mask.any() else np.nan)
             if self.use_stored_rollout_samples:
                 stored_sample_fracs.append(self._last_stored_sample_frac)
+            nonpre_policy = policy_mask & ~pre_mask
+            pre_policy = policy_mask & pre_mask
+            row_diag["pre_frac"].append(pre_policy.float().sum().item() / max(policy_mask.sum().item(), 1))
+            row_diag["iprob_pre"].append(iprob[pre_policy].mean().item() if pre_policy.any() else np.nan)
+            rs = self._last_row_stats
+            for name, mask in (("policy", nonpre_policy), ("pre", pre_policy), ("human", human_mask)):
+                if "w" in rs and mask.any():
+                    row_diag[f"w_{name}"].append(torch.nanmean(rs["w"][mask]).item())
+                if f"rank_acc_{name}" in row_diag and "rank_acc" in rs and mask.any():
+                    row_diag[f"rank_acc_{name}"].append(torch.nanmean(rs["rank_acc"][mask]).item())
 
             if action_mask.any():
                 expert_action_means.append(actions[action_mask].mean().item())
@@ -924,8 +1177,8 @@ class FlowMILE(BaseAlgorithm):
                 expert_action_means.append(np.nan)
 
             # Score diagnostics each cost extra flow-matching passes, so compute them only every
-            # log_score_metrics_every gradient steps (the rollout-score reuses this step's already-
-            # sampled rollout chunks, so it adds only a scoring pass, not another ODE rollout).
+            # log_score_metrics_every gradient steps (the rollout-score reuses this step's fresh rollout
+            # chunks when any were drawn; with stored pools and no anchor it samples one chunk itself).
             log_scores = (
                 self.config.log_score_metrics_every > 0
                 and self.step_counter % self.config.log_score_metrics_every == 0
@@ -941,7 +1194,12 @@ class FlowMILE(BaseAlgorithm):
                         score_non_intervention_means.append(
                             self._action_scores(self._index_obs(obs, policy_mask), actions[policy_mask]).mean().item()
                         )
-                    score_rollout_means.append(self._action_scores(obs, rollout_samples[0]).mean().item())
+                    diag_rollout = (
+                        rollout_samples[0]
+                        if rollout_samples is not None
+                        else self._sample_policy_actions(self.rollout_policy, obs, 1)[0]
+                    )
+                    score_rollout_means.append(self._action_scores(obs, diag_rollout).mean().item())
 
             with torch.no_grad():
                 if (
@@ -987,15 +1245,27 @@ class FlowMILE(BaseAlgorithm):
             # Raw (pre-probit) score means straight from _compute_intervention_probs: the rollout
             # baseline E_{a0~pi0} ell(a0,s) and the observed human-correction action score ell(a_h,s).
             # observed_human_score_mean is NaN unless condition_intervention_on_action=True and the
-            # batch contained label-1 human corrections.
+            # batch contained label-1 human corrections. Offline (label-2) rows are never scored; with
+            # condition_nonintervention_on_robot=True, expected_rollout_score_mean averages label-1 rows only.
             "expected_rollout_score_mean": float(np.nanmean(expected_rollout_score_means)) if np.any(~np.isnan(expected_rollout_score_means)) else float("nan"),
             "observed_human_score_mean": float(np.nanmean(observed_human_score_means)) if np.any(~np.isnan(observed_human_score_means)) else float("nan"),
             # Logged robot-action score on label-0 states, used as the baseline when
             # condition_nonintervention_on_robot=True (NaN otherwise / when no label-0 in the batch).
             "nonintervention_robot_score_mean": float(np.nanmean(nonintervention_robot_score_means)) if np.any(~np.isnan(nonintervention_robot_score_means)) else float("nan"),
+            # nonintervention_marginal='rollout': mean score of the sibling robot chunks scored against the
+            # logged robot action on label-0 states (NaN otherwise). Healthy => stays below
+            # nonintervention_robot_score_mean, i.e. accepted actions score above their siblings.
+            "rollout_marginal_score_mean": float(np.nanmean(rollout_marginal_score_means)) if np.any(~np.isnan(rollout_marginal_score_means)) else float("nan"),
         }
+        # w_*: effective BC weight the probit BCE puts on the row's own action (x lambda_intervention for
+        # the total-loss weight); policy = label-0 outside the pre-takeover window, pre = inside it.
+        # rank_acc_*: fraction of sibling chunks the accepted robot action outscores (0.5 = no signal).
+        for k, v in row_diag.items():
+            if v and np.any(~np.isnan(v)):
+                metrics_dict[k] = float(np.nanmean(v))
         # Fraction of the probit baseline that used stored collection-time pools (only when the option
-        # is on). ~1.0 on online-only batches; < 1.0 when offline-anchor rows fall back to fresh samples.
+        # is on), over the online rows the probit uses (offline rows are skipped); < 1.0 only when an
+        # online transition has no pool (e.g. loaded from a file written without them).
         if stored_sample_fracs and np.any(~np.isnan(stored_sample_fracs)):
             metrics_dict["stored_rollout_sample_frac"] = float(np.nanmean(stored_sample_fracs))
         # Score diagnostics are computed only on logging steps (log_score_metrics_every), so add them
