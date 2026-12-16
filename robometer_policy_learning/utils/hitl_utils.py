@@ -194,6 +194,48 @@ def _find_robosuite_env(env):
     raise RuntimeError("Could not locate the underlying robosuite env (no `.robots` found).")
 
 
+class ScaledExpert(torch.nn.Module):
+    """Frozen expert whose delta-pose actions are rescaled; the gripper command is left untouched.
+
+    Wrapping the policy (rather than scaling in the rollout loop) keeps the executed actions, the stored
+    actions and the expert's eval consistent. The translation and rotation blocks are each multiplied by
+    one scalar, so the direction within each block is preserved.
+    """
+
+    def __init__(self, expert, pos_scale: float = 1.0, rot_scale: float = 1.0):
+        super().__init__()
+        self.expert = expert
+        self.pos_scale, self.rot_scale = float(pos_scale), float(rot_scale)
+
+    def act(self, obs, *args, **kwargs):
+        action, extra = self.expert.act(obs, *args, **kwargs)
+        action = action.clone()
+        action[..., :3] *= self.pos_scale
+        action[..., 3:6] *= self.rot_scale
+        # Scales > 1 can leave the action space; the buffers expect actions inside its [-1, 1] bounds.
+        action[..., :6] = action[..., :6].clamp(-1.0, 1.0)
+        return action, extra
+
+
+def scale_expert(expert, env, pos_scale: Optional[float] = None, rot_scale: Optional[float] = None):
+    """Wrap ``expert`` in :class:`ScaledExpert`, or return it unchanged when both scales are 1 / None.
+
+    Only delta OSC_POSE control is supported: scaling an absolute pose target would move the goal
+    toward the world origin instead of shortening the step.
+    """
+    pos_scale = 1.0 if pos_scale is None else float(pos_scale)
+    rot_scale = 1.0 if rot_scale is None else float(rot_scale)
+    if pos_scale <= 0 or rot_scale <= 0:
+        raise ValueError(f"Expert action scales must be > 0, got pos={pos_scale}, rot={rot_scale}.")
+    if pos_scale == 1.0 and rot_scale == 1.0:
+        return expert
+    controller = _find_robosuite_env(env).robots[0].controller
+    if getattr(controller, "name", "") != "OSC_POSE" or not bool(getattr(controller, "use_delta", True)):
+        raise ValueError(f"Expert action scaling needs delta OSC_POSE control, got {describe_control_mode(env)}.")
+    logger.info(f"Expert actions rescaled: position x{pos_scale}, rotation x{rot_scale} (gripper unchanged).")
+    return ScaledExpert(expert, pos_scale, rot_scale)
+
+
 def describe_control_mode(env) -> str:
     """Human-readable description of the env controller's action mode (DELTA vs ABSOLUTE).
 
@@ -406,7 +448,8 @@ class HitlRolloutWorker:
     and the SpaceMouse, including while the policy is driving; ESC raises KeyboardInterrupt.
     ``step_fps`` caps the wall-clock rate of every env step (policy, expert or human) while a human is
     watching (on-screen real/toggle collection) so they have time to react and steer; the sim itself
-    is unaffected. ``cmd_eps`` is the teleop deadzone: commands with a smaller pose-delta norm are
+    is unaffected. In toggle mode ``expert_step_fps`` (if set) overrides it for expert-driven steps.
+    ``cmd_eps`` is the teleop deadzone: commands with a smaller pose-delta norm are
     ignored (the sim stays paused) so sensor drift does not add near-zero steps.
     """
 
@@ -444,6 +487,7 @@ class HitlRolloutWorker:
         video_dir: str = None,
         video_fps: int = 20,
         step_fps: Optional[float] = None,
+        expert_step_fps: Optional[float] = None,
     ):
         self.env = env
         self.actor = actor
@@ -472,6 +516,11 @@ class HitlRolloutWorker:
         # Wall-clock cap on env steps during on-screen human collection (None = unthrottled).
         # Only pacing changes: env.step advances a fixed sim timestep regardless of real time.
         self.step_fps = float(step_fps) if step_fps else None
+        # Toggle mode only: separate cap for steps the expert drives. A cheap low-dim expert always
+        # hits the step_fps cap, while an image policy's inference keeps it below the cap, so the
+        # expert looks much faster on screen; a lower rate makes it easier to see when to release.
+        # None = fall back to step_fps.
+        self.expert_step_fps = float(expert_step_fps) if expert_step_fps else None
 
         # Debug video recording: when on, each episode's executed-step frames (with the
         # POLICY/HUMAN overlay) are buffered and written to an mp4 under ``video_dir``.
@@ -585,9 +634,11 @@ class HitlRolloutWorker:
                 # Toggle mode: only the takeover toggle is needed (the expert, not a teleop device,
                 # supplies the actions), so do NOT open a keyboard/spacemouse movement device.
                 self.toggle = TakeoverToggle(takeover_key)
+                self._skip_key = _SkipEpisodeKey(_SKIP_EPISODE_KEY)
                 logger.info(
                     f"HITL expert-toggle mode: human toggles takeover with '{takeover_key}'; expert "
-                    f"{type(self.expert_policy).__name__} supplies actions while in control."
+                    f"{type(self.expert_policy).__name__} supplies actions while in control "
+                    f"(skip episode: '{_SKIP_EPISODE_KEY}')."
                 )
             else:
                 from robosuite.utils.input_utils import input2action
@@ -915,6 +966,7 @@ class HitlRolloutWorker:
         use_teleop = allow_human and not self.simulated and not self.expert_teleop
         # Throttle only when a human is watching and may need to react (not self-collect/simulated).
         throttle = self.step_fps is not None and self.enable_render and (use_teleop or use_expert_toggle)
+        expert_throttle = self.expert_step_fps is not None and self.enable_render and use_expert_toggle
 
         obs = _extract0(env.reset()[0])
         if use_teleop:
@@ -924,6 +976,7 @@ class HitlRolloutWorker:
             self._sync_gripper_latch(obs)
         elif use_expert_toggle:
             toggle.reset(active=False)
+            self._skip_key.pressed = False  # a press that ended the previous episode must not skip this one
         if use_criteria and hasattr(self.intervention_criteria, "reset"):
             self.intervention_criteria.reset()  # clear any leftover intervention hold
         self._record_frames = [] if self.record_video else None  # debug video buffer for this episode
@@ -1116,8 +1169,13 @@ class HitlRolloutWorker:
             # Pad every step to 1/step_fps (evens out cached-chunk vs. inference steps, and slows human
             # teleop without shrinking its actions). t_step is taken before the teleop wait, so time
             # spent waiting for a command counts and the first move after takeover is not delayed.
-            if throttle:
-                remaining = 1.0 / self.step_fps - (time.perf_counter() - t_step)
+            fps = None
+            if expert_throttle and mode == "HUMAN":
+                fps = self.expert_step_fps
+            elif throttle:
+                fps = self.step_fps
+            if fps is not None:
+                remaining = 1.0 / fps - (time.perf_counter() - t_step)
                 if remaining > 0:
                     time.sleep(remaining)
 

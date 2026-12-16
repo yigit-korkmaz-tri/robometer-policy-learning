@@ -134,12 +134,18 @@ Controls:
                 n = skip episode, ESC = quit.
   * SpaceMouse: Tab = take/release control, move/twist the puck to move, left button = toggle gripper,
                 n = skip episode, ESC = quit.
-  * Toggle:     Tab = take/release control (expert drives while taken over), ESC = quit.
-  'n' works for either device, including while the policy is still driving. Taking over keeps a
+  * Toggle:     Tab = take/release control (expert drives while taken over), n = skip episode,
+                ESC = quit.
+  'n' works in every mode, including while the policy is still driving. Taking over keeps a
   closed gripper closed. Motion scale: ``teleop.pos_sensitivity`` / ``teleop.rot_sensitivity``
   (default 1.0). ``teleop.step_fps=<N>`` slows every step (policy and human) to ~N steps/s on screen
   so the human has time to take over and steer (null = full speed; only wall-clock pacing changes,
-  not the sim). ``teleop.cmd_deadzone`` ignores teleop commands smaller than it (sensor drift).
+  not the sim). In toggle mode ``teleop.expert_step_fps=<M>`` paces the expert-driven steps separately
+  (null = use step_fps), so you can slow the correction down to judge when to release.
+  ``teleop.cmd_deadzone`` ignores teleop commands smaller than it (sensor drift).
+  In toggle mode ``hitl.expert_pos_scale`` / ``hitl.expert_rot_scale`` multiply the expert's delta
+  translation / rotation (gripper untouched), e.g. to match the policy's action magnitude. Unlike the
+  fps caps this changes the executed AND stored actions.
 """
 
 import os
@@ -154,7 +160,6 @@ import random
 import sys
 from collections import OrderedDict
 from datetime import datetime
-from typing import Optional
 
 import h5py
 import numpy as np
@@ -189,6 +194,7 @@ from robometer_policy_learning.utils.hitl_utils import (
     compute_sirius_weights,
     describe_control_mode,
     get_intervention_criteria,
+    scale_expert,
     label_action_modes,
     load_precollected_hitl,
 )
@@ -197,7 +203,7 @@ from robometer_policy_learning.utils.numpy_compat import allow_numpy2_rng_pickle
 
 # collect_hitl_rollout.py's HDF5 writer (the precollected-dataset schema) lives next to this script.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from collect_hitl_rollout import _read_source_env_args, _write_h5
+from collect_hitl_rollout import EXPERT_STATE_KEY, _read_source_env_args, _toggle_expert_obs, _write_h5
 
 logger = get_logger()
 # Actors trained in the robometer (numpy 2) env pickle an RNG that numpy 1.26 can't rebuild.
@@ -268,58 +274,6 @@ def _resolve_checkpoint_dir(load_dir: str, checkpoint=None) -> str:
         numeric = [d for d in steps if d.isdigit()]
         chosen = max(numeric, key=int) if numeric else sorted(steps)[-1]
     return os.path.join(ckpt_root, chosen)
-
-
-# Env obs key carrying the toggle-mode expert's own raw state when its low-dim obs differ from the policy's.
-EXPERT_STATE_KEY = "expert_state"
-
-
-def _toggle_expert_obs(cfg: DictConfig) -> Optional[dict]:
-    """Decide how a toggle-mode expert must be fed, from its pretraining config.
-
-    Returns None when the expert sees the same obs as the policy (same ``use_full_state`` and
-    low-dim normalization), else ``{"full_state": bool}``: the HITL env then also emits the
-    expert's RAW state under ``EXPERT_STATE_KEY`` and the expert reads that instead of the
-    policy's (possibly z-scored, possibly proprio-only) ``state``. E.g. an image Can policy
-    (use_full_state=false, normalize_lowdim_obs=true) with a full-state RL expert.
-    """
-    expert_dir = OmegaConf.select(cfg, "hitl.expert_load_dir", default=None)
-    if not expert_dir:
-        return None
-    # expert_load_dir is a run dir, or (backward compat) a checkpoint dir <run>/checkpoints/<step>.
-    candidates = [expert_dir, os.path.join(expert_dir, os.pardir, os.pardir)]
-    cfg_paths = [os.path.join(d, ".hydra", "config.yaml") for d in candidates]
-    cfg_path = next((c for c in cfg_paths if os.path.exists(c)), None)
-    if cfg_path is None:
-        logger.warning(
-            f"No .hydra/config.yaml for the expert under {expert_dir}: cannot check its obs, assuming they "
-            "match the policy's (copy the expert run's .hydra/ alongside its checkpoint to enable the check)."
-        )
-        return None
-    ecfg = OmegaConf.load(cfg_path)
-    policy_full = bool(OmegaConf.select(cfg, "env.use_full_state", default=False))
-    policy_norm = bool(OmegaConf.select(cfg, "training.normalize_lowdim_obs", default=False) or False)
-    expert_full = bool(OmegaConf.select(ecfg, "env.use_full_state", default=False))
-    expert_norm = bool(OmegaConf.select(ecfg, "training.normalize_lowdim_obs", default=False) or False)
-    if expert_full == policy_full and expert_norm == policy_norm:
-        return None
-    if expert_norm:
-        raise NotImplementedError(
-            f"Toggle expert ({cfg_path}) normalizes its low-dim obs but the policy's obs differ from it; "
-            "feeding it would need the expert's dataset stats. Use an expert trained on raw state."
-        )
-    expert_drop = set(OmegaConf.select(ecfg, "env.extra_keys_to_drop", default=[]) or [])
-    if not {"agentview_image", "robot0_eye_in_hand_image"} <= expert_drop:
-        raise NotImplementedError(
-            f"Toggle expert ({cfg_path}) uses image obs and its low-dim obs differ from the policy's; only "
-            "low-dim experts can be fed a separate state."
-        )
-    logger.info(
-        f"Toggle expert obs differ from the policy's (expert: use_full_state={expert_full}, normalized={expert_norm}; "
-        f"policy: use_full_state={policy_full}, normalized={policy_norm}). The HITL env also emits the expert's raw "
-        f"state as '{EXPERT_STATE_KEY}' (hidden from the policy and the buffers); the expert reads it as 'state'."
-    )
-    return {"full_state": expert_full}
 
 
 def _run_identity(path) -> str:
@@ -727,6 +681,12 @@ def main(cfg: DictConfig):
                 f"Toggle mode: human controls takeover timing; expert {type(expert_policy).__name__} "
                 f"from {expert_path} supplies actions while in control."
             )
+            expert_policy = scale_expert(
+                expert_policy,
+                env,
+                pos_scale=OmegaConf.select(cfg, "hitl.expert_pos_scale", default=None),
+                rot_scale=OmegaConf.select(cfg, "hitl.expert_rot_scale", default=None),
+            )
         elif human_mode != "real":
             raise ValueError(f"hitl.human_mode must be 'real', 'simulated', or 'toggle', got {human_mode!r}.")
 
@@ -1025,6 +985,7 @@ def main(cfg: DictConfig):
             pos_sensitivity=float(OmegaConf.select(cfg, "teleop.pos_sensitivity", default=1.0)),
             rot_sensitivity=float(OmegaConf.select(cfg, "teleop.rot_sensitivity", default=1.0)),
             step_fps=OmegaConf.select(cfg, "teleop.step_fps", default=None),
+            expert_step_fps=OmegaConf.select(cfg, "teleop.expert_step_fps", default=None),
             cmd_eps=float(OmegaConf.select(cfg, "teleop.cmd_deadzone", default=1e-6)),
             # Only open the teleop device (e.g. the single SpaceMouse) when a real human will actually
             # teleoperate online. Warmup/expert/simulated collection is autonomous, so a worker built
@@ -1349,6 +1310,8 @@ def main(cfg: DictConfig):
                         "collection_actor": actor_file, "noise_reproduces_base_policy": it == 0,
                         "rollout_samples": pool_info,
                         "human_mode": human_mode, "store_only_human": store_only_human,
+                        "expert_pos_scale": getattr(expert_policy, "pos_scale", None),
+                        "expert_rot_scale": getattr(expert_policy, "rot_scale", None),
                         "keep_only_hitl_rollouts": keep_only_hitl_rollouts,
                         "segment_by_intervention": segment_by_intervention,
                         "n_action_steps": n_exec, "chunk_size": chunk_size, "obs_are_raw": True,
